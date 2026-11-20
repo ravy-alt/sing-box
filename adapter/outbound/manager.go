@@ -39,11 +39,14 @@ func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, e
 	m.access.Lock()
 	defer m.access.Unlock()
 	if m.defaultTag != "" && m.defaultOutbound == nil {
-		defaultEndpoint, loaded := m.endpoint.Get(m.defaultTag)
+		defaultTarget, loaded := providerOutbound(m.outbounds, m.defaultTag)
+		if !loaded {
+			defaultTarget, loaded = m.endpoint.Get(m.defaultTag)
+		}
 		if !loaded {
 			return E.New("default outbound not found: ", m.defaultTag)
 		}
-		m.defaultOutbound = defaultEndpoint
+		m.defaultOutbound = defaultTarget
 	}
 	if m.defaultOutbound == nil {
 		directOutbound, err := defaultOutboundFallback()
@@ -90,6 +93,22 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func sortOutbounds(outbounds []adapter.Outbound) ([]adapter.Outbound, error) {
+	// Providers materialize their members during bootstrap, after Initialize.
+	// Sort by the owner, but keep the member tag on the actual dialer/import.
+	dependencies := make(map[string][]string, len(outbounds))
+	for _, outbound := range outbounds {
+		dependencies[outbound.Tag()] = slices.Clone(outbound.Dependencies())
+	}
+	for _, tags := range dependencies {
+		for i, tag := range tags {
+			if _, static := dependencies[tag]; !static {
+				target, _ := providerOutbound(outbounds, tag)
+				if member, ok := target.(adapter.ProvidedOutbound); ok {
+					tags[i] = member.ProviderTag()
+				}
+			}
+		}
+	}
 	sortedOutbounds := make([]adapter.Outbound, 0, len(outbounds))
 	sorted := make(map[string]bool)
 	for {
@@ -100,8 +119,7 @@ func sortOutbounds(outbounds []adapter.Outbound) ([]adapter.Outbound, error) {
 			if sorted[outboundTag] {
 				continue
 			}
-			dependencies := outboundToSort.Dependencies()
-			for _, dependency := range dependencies {
+			for _, dependency := range dependencies[outboundTag] {
 				if !sorted[dependency] {
 					continue sortOne
 				}
@@ -121,7 +139,7 @@ func sortOutbounds(outbounds []adapter.Outbound) ([]adapter.Outbound, error) {
 		})
 		var lintOutbound func(oTree []string, oCurrent adapter.Outbound) error
 		lintOutbound = func(oTree []string, oCurrent adapter.Outbound) error {
-			problemOutboundTag := common.Find(oCurrent.Dependencies(), func(it string) bool {
+			problemOutboundTag := common.Find(dependencies[oCurrent.Tag()], func(it string) bool {
 				return !sorted[it]
 			})
 			if common.Contains(oTree, problemOutboundTag) {
@@ -142,8 +160,14 @@ func sortOutbounds(outbounds []adapter.Outbound) ([]adapter.Outbound, error) {
 
 func (m *Manager) Outbounds() []adapter.Outbound {
 	m.access.RLock()
-	defer m.access.RUnlock()
-	return m.outbounds
+	outbounds := append([]adapter.Outbound(nil), m.outbounds...)
+	m.access.RUnlock()
+	for _, outbound := range append([]adapter.Outbound(nil), outbounds...) {
+		if provider, ok := outbound.(adapter.OutboundProvider); ok {
+			outbounds = append(outbounds, provider.ProviderOutbounds()...)
+		}
+	}
+	return outbounds
 }
 
 func (m *Manager) Outbound(tag string) (adapter.Outbound, bool) {
@@ -153,7 +177,24 @@ func (m *Manager) Outbound(tag string) (adapter.Outbound, bool) {
 	if found {
 		return outbound, true
 	}
+	m.access.RLock()
+	outbounds := append([]adapter.Outbound(nil), m.outbounds...)
+	m.access.RUnlock()
+	if member, loaded := providerOutbound(outbounds, tag); loaded {
+		return member, true
+	}
 	return m.endpoint.Get(tag)
+}
+
+func providerOutbound(outbounds []adapter.Outbound, tag string) (adapter.Outbound, bool) {
+	for _, outbound := range outbounds {
+		if provider, ok := outbound.(adapter.OutboundProvider); ok {
+			if member, loaded := provider.ProviderOutbound(tag); loaded {
+				return member, true
+			}
+		}
+	}
+	return nil, false
 }
 
 func (m *Manager) Default() adapter.Outbound {
