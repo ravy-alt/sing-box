@@ -39,6 +39,9 @@ func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, e
 	m.access.Lock()
 	defer m.access.Unlock()
 	if m.defaultTag != "" && m.defaultOutbound == nil {
+		if adapter.IsSubscriptionSource(m.outboundByTag[m.defaultTag]) {
+			return E.New("default outbound cannot be a subscription source; use import: ", m.defaultTag)
+		}
 		defaultTarget, loaded := providerOutbound(m.outbounds, m.defaultTag)
 		if !loaded {
 			defaultTarget, loaded = m.endpoint.Get(m.defaultTag)
@@ -52,6 +55,9 @@ func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, e
 		directOutbound, err := defaultOutboundFallback()
 		if err != nil {
 			return E.Cause(err, "create direct outbound for fallback")
+		}
+		if _, exists := m.outboundByTag[directOutbound.Tag()]; exists {
+			return E.New("fallback outbound tag conflicts with subscription source: ", directOutbound.Tag(), "; configure an explicit route.final")
 		}
 		m.outbounds = append(m.outbounds, directOutbound)
 		m.outboundByTag[directOutbound.Tag()] = directOutbound
@@ -219,7 +225,7 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 	}
 	m.outbounds = append(m.outbounds, outbound)
 	m.outboundByTag[tag] = outbound
-	if tag == m.defaultTag || (m.defaultTag == "" && m.defaultOutbound == nil) {
+	if !adapter.IsSubscriptionSource(outbound) && (tag == m.defaultTag || (m.defaultTag == "" && m.defaultOutbound == nil)) {
 		m.defaultOutbound = outbound
 	}
 	return nil

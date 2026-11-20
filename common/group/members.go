@@ -98,10 +98,12 @@ func ValidateBase(base []string, hasImports bool, fallback string) error {
 	if len(base) == 0 && !hasImports && fallback == "" {
 		return E.New("missing tags, import or empty_fallback")
 	}
-	for i, tag := range base {
-		if slices.Contains(base[:i], tag) {
+	seen := make(map[string]struct{}, len(base))
+	for _, tag := range base {
+		if _, exists := seen[tag]; exists {
 			return E.New("duplicate tag: ", tag)
 		}
+		seen[tag] = struct{}{}
 	}
 	return nil
 }
@@ -137,6 +139,15 @@ func (m *Members) OptionalImportDependency(tag string) bool {
 	if tag == m.fallback || !m.history.Allows(m.owner, tag) || slices.Contains(m.base(), tag) {
 		return false
 	}
+	for _, spec := range m.imports {
+		if spec.Group == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Members) ImportsSource(tag string) bool {
 	for _, spec := range m.imports {
 		if spec.Group == tag {
 			return true

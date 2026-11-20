@@ -43,6 +43,9 @@ func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options 
 		if isDialerOptionsWrapper {
 			domainResolvers[outboundOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
 		}
+		if source, ok := outboundOptions.Options.(*option.SubscriptionOutboundOptions); ok && source.OverrideDialer != nil && source.OverrideDialer.DomainResolver != nil {
+			staticTransports = append(staticTransports, source.OverrideDialer.DomainResolver.Server)
+		}
 	}
 	for _, endpointOptions := range options.Endpoints {
 		dialerOptionsWrapper, isDialerOptionsWrapper := endpointOptions.Options.(option.DialerOptionsWrapper)
