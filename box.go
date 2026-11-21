@@ -471,13 +471,18 @@ func New(options Options) (*Box, error) {
 		timeService.TimeService = ntpService
 	}
 	err = outboundManager.Initialize(func() (adapter.Outbound, error) {
-		return direct.NewOutbound(
+		directOutbound, err := direct.NewOutbound(
 			ctx,
 			router,
 			logFactory.NewLogger("outbound/direct"),
 			"direct",
 			option.DirectOutboundOptions{},
 		)
+		if err != nil {
+			return nil, err
+		}
+		adapter.OutboundNamesFromContext(ctx).Register([]adapter.OutboundName{{Tag: directOutbound.Tag(), Name: directOutbound.Tag()}}, nil)
+		return directOutbound, nil
 	})
 	if err != nil {
 		return nil, err
