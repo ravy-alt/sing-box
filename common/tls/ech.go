@@ -60,6 +60,7 @@ func parseECHClientConfig(ctx context.Context, clientConfig ECHCapableConfig, op
 			state: &echClientState{
 				entries: make(map[string]echClientEntry),
 			},
+			dnsServer: directResolver,
 		}, nil
 	}
 }
@@ -126,6 +127,7 @@ type echClientEntry struct {
 }
 
 type ECHClientConfig struct {
+	dnsServer bool
 	ECHCapableConfig
 	ctx             context.Context
 	dnsRouter       adapter.DNSRouter
@@ -194,7 +196,13 @@ func (s *ECHClientConfig) loadECHConfigList(ctx context.Context) ([]byte, error)
 			},
 		},
 	}
-	response, err := s.dnsRouter.Exchange(ctx, message, queryOptions)
+	purpose := "proxy-server"
+	if s.dnsServer {
+		purpose = "dns-server"
+	}
+	queryCtx := adapter.ContextWithDNSQueryInfo(ctx, adapter.DNSQueryInfo{Purpose: purpose})
+	queryCtx, _ = adapter.ContextWithDNSQueryTrace(queryCtx)
+	response, err := s.dnsRouter.Exchange(queryCtx, message, queryOptions)
 	if err != nil {
 		return nil, E.Cause(err, "fetch ECH config list for ", queryServerName)
 	}
@@ -260,6 +268,7 @@ func (s *ECHClientConfig) Clone() Config {
 		domainResolver:   s.domainResolver,
 		queryServerName:  s.queryServerName,
 		state:            s.state,
+		dnsServer:        s.dnsServer,
 	}
 }
 
