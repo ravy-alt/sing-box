@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,7 +126,9 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 			dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 		}
 		err = E.Cause(err, "open connection to ", remoteString, dialerString)
-		m.deleteURLTestHistory(metadata.OutboundChain, err)
+		if !E.IsClosedOrCanceled(err) {
+			m.deleteURLTestHistory(ctx, N.NetworkTCP)
+		}
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		m.logger.ErrorContext(ctx, err)
 		return
@@ -199,7 +200,9 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain, err)
+			if !E.IsClosedOrCanceled(err) {
+				m.deleteURLTestHistory(ctx, N.NetworkUDP)
+			}
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -225,7 +228,9 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "listen packet connection", dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain, err)
+			if !E.IsClosedOrCanceled(err) {
+				m.deleteURLTestHistory(ctx, N.NetworkUDP)
+			}
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -287,20 +292,29 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
 }
 
-func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
-	if E.IsClosedOrCanceled(err) {
+func (m *ConnectionManager) deleteURLTestHistory(ctx context.Context, network string) {
+	if ctx.Err() != nil || adapter.IsURLTest(ctx) || network != N.NetworkTCP {
 		return
 	}
-	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
-		group, isURLTestGroup := it.(adapter.URLTestGroup)
-		return group, isURLTestGroup
-	})
-	if len(urlTestGroups) == 0 {
+	metadata := adapter.ContextFrom(ctx)
+	if metadata == nil {
 		return
 	}
-	m.urlTestHistory.DeleteURLTestHistory(chain[len(chain)-1].Tag())
-	for _, group := range slices.Backward(urlTestGroups) {
-		group.PerformUpdateCheck()
+	chain := metadata.OutboundTrace.Chain()
+	for i := len(chain) - 1; i >= 0; i-- {
+		node := chain[i]
+		control, _ := adapter.OutboundGroupFor(node)
+		group, ok := control.(adapter.URLTestGroup)
+		if !ok {
+			continue
+		}
+		for _, leaf := range chain[i+1:] {
+			if _, isGroup := adapter.OutboundGroupFor(leaf); !isGroup {
+				m.urlTestHistory.DeleteURLTestHistory(leaf.Tag(), urltest.OutboundTestURL(node))
+				group.PerformUpdateCheck()
+				break
+			}
+		}
 	}
 }
 

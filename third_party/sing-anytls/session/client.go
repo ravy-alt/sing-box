@@ -58,13 +58,14 @@ func NewClient(ctx context.Context, logger logger.Logger, dialOut util.DialOutFu
 	c.die, c.dieCancel = context.WithCancel(ctx)
 	c.idleSession = skiplist.NewSkipList[uint64, *Session]()
 	go func() {
+		ticker := time.NewTicker(idleSessionCheckInterval)
+		defer ticker.Stop()
 		for {
-			time.Sleep(idleSessionCheckInterval)
-			c.idleCleanup()
 			select {
 			case <-c.die.Done():
 				return
-			default:
+			case <-ticker.C:
+				c.idleCleanup()
 			}
 		}
 	}()
@@ -90,18 +91,15 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 		return nil, fmt.Errorf("failed to create session: %w", err)
 	}
 	stream, err = session.openStream(func() {
-		// If Session is not closed, put this Stream to pool
-		if !session.IsClosed() {
-			select {
-			case <-c.die.Done():
-				// Now client has been closed
-				go session.Close()
-			default:
-				c.idleSessionLock.Lock()
-				session.idleSince = time.Now()
-				c.idleSession.Insert(math.MaxUint64-session.seq, session)
-				c.idleSessionLock.Unlock()
-			}
+		c.idleSessionLock.Lock()
+		closed := c.die.Err() != nil
+		if !closed && !session.IsClosed() {
+			session.idleSince = time.Now()
+			c.idleSession.Insert(math.MaxUint64-session.seq, session)
+		}
+		c.idleSessionLock.Unlock()
+		if closed {
+			go session.Close()
 		}
 	})
 	if err != nil {
@@ -142,6 +140,11 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	}
 
 	c.sessionsLock.Lock()
+	if c.die.Err() != nil {
+		c.sessionsLock.Unlock()
+		underlying.Close()
+		return nil, io.ErrClosedPipe
+	}
 	c.sessions[session.seq] = session
 	c.sessionsLock.Unlock()
 

@@ -85,6 +85,14 @@ func proxyProviderRouter(server *Server) http.Handler {
 				render.JSON(w, r, ErrNotFound)
 				return
 			}
+			query := r.URL.Query()
+			if !query.Has("timeout") {
+				query.Set("timeout", "15000")
+			}
+			if query.Get("url") == "" {
+				query.Set("url", provider.Status().TestURL)
+			}
+			r.URL.RawQuery = query.Encode()
 			getProxyDelay(server)(w, r.WithContext(context.WithValue(r.Context(), CtxKeyProxy, outbound)))
 		})
 	})

@@ -188,10 +188,26 @@ func (c *CacheFile) loopCacheCleanup(interval time.Duration, cleanupFunc func())
 }
 
 func (c *CacheFile) cleanupDNSCache() {
+	c.dnsCacheWriteAccess.Lock()
+	defer c.dnsCacheWriteAccess.Unlock()
 	now := time.Now()
+	c.saveDNSCacheAccess.Lock()
+	for key, entry := range c.saveDNSCache {
+		if !c.disableExpire && now.After(entry.expireAt.Add(c.optimisticTimeout)) {
+			delete(c.saveDNSCache, key)
+		}
+	}
+	c.saveDNSCacheAccess.Unlock()
 	err := c.batch(func(tx *bbolt.Tx) error {
 		bucket := c.bucket(tx, bucketDNSCache)
 		if bucket == nil {
+			if c.cacheID == nil {
+				if tx.Bucket(bucketDNSCacheInfo) != nil {
+					return tx.DeleteBucket(bucketDNSCacheInfo)
+				}
+			} else if root := tx.Bucket(c.cacheID); root != nil && root.Bucket(bucketDNSCacheInfo) != nil {
+				return root.DeleteBucket(bucketDNSCacheInfo)
+			}
 			return nil
 		}
 		var emptyTransports [][]byte
@@ -240,6 +256,39 @@ func (c *CacheFile) cleanupDNSCache() {
 		if err != nil {
 			return err
 		}
+		if infos := c.bucket(tx, bucketDNSCacheInfo); infos != nil {
+			var orphanBuckets [][]byte
+			if err := infos.ForEachBucket(func(name []byte) error {
+				answers := bucket.Bucket(name)
+				if answers == nil {
+					orphanBuckets = append(orphanBuckets, append([]byte(nil), name...))
+					return nil
+				}
+				metadata := infos.Bucket(name)
+				var orphanKeys [][]byte
+				if err := metadata.ForEach(func(key, value []byte) error {
+					if answers.Get(key) == nil {
+						orphanKeys = append(orphanKeys, append([]byte(nil), key...))
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				for _, key := range orphanKeys {
+					if err := metadata.Delete(key); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, name := range orphanBuckets {
+				if err := infos.DeleteBucket(name); err != nil {
+					return err
+				}
+			}
+		}
 		for _, name := range emptyTransports {
 			err = bucket.DeleteBucket(name)
 			if infos := c.bucket(tx, bucketDNSCacheInfo); infos != nil && infos.Bucket(name) != nil {
@@ -259,10 +308,19 @@ func (c *CacheFile) cleanupDNSCache() {
 }
 
 func (c *CacheFile) clearRDRC() {
+	if err := c.ClearRDRC(); err != nil {
+		c.logger.Warn("clear RDRC: ", err)
+	}
+}
+
+func (c *CacheFile) ClearRDRC() error {
+	c.rdrcWriteAccess.Lock()
+	defer c.rdrcWriteAccess.Unlock()
 	c.saveRDRCAccess.Lock()
+	c.rdrcGeneration++
 	clear(c.saveRDRC)
 	c.saveRDRCAccess.Unlock()
-	err := c.batch(func(tx *bbolt.Tx) error {
+	return c.batch(func(tx *bbolt.Tx) error {
 		if c.cacheID == nil {
 			if tx.Bucket(bucketRDRC) == nil {
 				return nil
@@ -275,12 +333,11 @@ func (c *CacheFile) clearRDRC() {
 		}
 		return bucket.DeleteBucket(bucketRDRC)
 	})
-	if err != nil {
-		c.logger.Warn("clear RDRC: ", err)
-	}
 }
 
 func (c *CacheFile) cleanupRDRC() {
+	c.rdrcWriteAccess.Lock()
+	defer c.rdrcWriteAccess.Unlock()
 	now := time.Now()
 	err := c.batch(func(tx *bbolt.Tx) error {
 		bucket := c.bucket(tx, bucketRDRC)

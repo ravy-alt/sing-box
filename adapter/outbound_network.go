@@ -16,6 +16,9 @@ var ErrOutboundNetworkUnsupported = errors.New("outbound network is disabled or 
 // callbacks keep private subscription managers and their generations together;
 // their raw objects must never escape this traversal for use as dialers.
 func CheckOutboundDialerNetwork(ctx context.Context, outbound Outbound, manager OutboundManager, network string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	type hop struct{ tag, network string }
 	path := make(map[hop]bool)
 	var walk func(context.Context, Outbound, OutboundManager, string, int) error

@@ -2,7 +2,9 @@ package subscription
 
 import (
 	"context"
+	"reflect"
 
+	"github.com/sagernet/sing-box/common/dependency"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -45,6 +47,27 @@ func prepareImportedDialer(ctx context.Context, options any, node string, defaul
 		dial.DomainResolver = explicit
 		wrapper.ReplaceDialerOptions(dial)
 		graph[node] = append(graph[node], "dns_server:"+explicit.Server)
+	}
+	return nil
+}
+
+// Validate after construction, when every resource in the declaring scope exists.
+// Download failures may be retried; invalid references must fail immediately.
+func (s *Subscription) validateReferences() error {
+	for _, entry := range []struct {
+		name  string
+		value any
+	}{
+		{"http_client", s.options.HTTPClient}, {"bootstrap_http_client", s.options.BootstrapHTTPClient}, {"override_dialer", s.options.OverrideDialer},
+	} {
+		if err := dependency.VisitReferences(reflect.ValueOf(entry.value), func(kind, tag string) (string, error) {
+			if tag != "" && !externalReferenceExists(s.ctx, kind, tag) {
+				return "", E.New(entry.name, ": ", kind, " not found in the declaring scope: ", tag)
+			}
+			return tag, nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

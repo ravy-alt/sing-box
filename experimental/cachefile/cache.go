@@ -61,6 +61,10 @@ type CacheFile struct {
 	saveAddress6        map[string]netip.Addr
 	saveRDRCAccess      sync.RWMutex
 	saveRDRC            map[saveCacheKey]bool
+	rdrcWriteAccess     sync.Mutex
+	rdrcGeneration      uint64
+	rdrcClosing         bool
+	rdrcWorkers         sync.WaitGroup
 	dnsCacheWriteAccess sync.Mutex
 	dnsCacheSequence    uint64
 	dnsCacheClosing     bool
@@ -151,6 +155,10 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 			return err
 		}
 		scope.Add(func() error {
+			c.saveRDRCAccess.Lock()
+			c.rdrcClosing = true
+			c.saveRDRCAccess.Unlock()
+			c.rdrcWorkers.Wait()
 			c.saveDNSCacheAccess.Lock()
 			c.dnsCacheClosing = true
 			c.saveDNSCacheAccess.Unlock()
@@ -169,14 +177,17 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 
 func (c *CacheFile) startCacheCleanup() {
 	if c.storeDNS {
-		c.clearRDRC()
+		if !c.storeRDRC {
+			c.clearRDRC()
+		}
 		c.cleanupDNSCache()
-		interval := c.optimisticTimeout / 2
+		interval := min(c.optimisticTimeout/2, time.Hour)
 		if interval <= 0 {
 			interval = time.Hour
 		}
 		go c.loopCacheCleanup(interval, c.cleanupDNSCache)
-	} else if c.storeRDRC {
+	}
+	if c.storeRDRC {
 		c.cleanupRDRC()
 		interval := c.rdrcTimeout / 2
 		if interval <= 0 {

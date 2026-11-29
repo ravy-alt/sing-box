@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
@@ -81,12 +80,18 @@ func (s *Subscription) URLTest(ctx context.Context) (map[string]uint16, error) {
 	s.mu.Unlock()
 	defer s.testCalls.Done()
 	defer g.release()
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.options.DownloadTimeout))
+	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(s.updatesCtx, cancel)
 	stopGeneration := context.AfterFunc(g.scope.Context(), cancel)
 	defer stopGeneration()
 	defer stop()
 	defer cancel()
+	select {
+	case s.testGate <- struct{}{}:
+		defer func() { <-s.testGate }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	revision, changed := s.members.Updates().State()
 	if revision != members.Revision {
 		return nil, context.Canceled
@@ -150,9 +155,6 @@ loop:
 		}()
 	}
 	wg.Wait()
-	if ctx.Err() != nil {
-		return result, ctx.Err()
-	}
 	s.mu.Lock()
 	if s.current == g && !s.closed {
 		s.members.Updates().Commit(members.Revision, func() {
@@ -166,5 +168,5 @@ loop:
 	// selection from the current leaves, not the aliases captured at test start.
 	s.PerformUpdateCheck()
 	s.notify()
-	return result, nil
+	return result, ctx.Err()
 }

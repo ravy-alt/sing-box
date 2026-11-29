@@ -114,6 +114,7 @@ func (t *RaceTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.
 		response *mDNS.Msg
 		err      error
 		actual   string
+		path     *adapter.OutboundTrace
 	}
 	results := make(chan result, len(t.servers))
 	for _, server := range t.servers {
@@ -122,16 +123,21 @@ func (t *RaceTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.
 		go func() {
 			childCtx, trace := adapter.ContextWithDNSQueryTrace(ctx)
 			response, err := server.Exchange(childCtx, query)
-			results <- result{server.Tag(), response, err, trace.Server(server.Tag())}
+			results <- result{server.Tag(), response, err, trace.Server(server.Tag()), trace.DialerTrace()}
 		}()
 	}
 	var negative *mDNS.Msg
 	var negativeServer string
-	setServer := func(server string) { adapter.DNSQueryTraceFromContext(parent).SetServer(server) }
+	var negativePath *adapter.OutboundTrace
+	setServer := func(server string, path *adapter.OutboundTrace) {
+		trace := adapter.DNSQueryTraceFromContext(parent)
+		trace.SetServer(server)
+		trace.SetDialerTrace(path)
+	}
 	var failures []error
 	canceled := func() (*mDNS.Msg, error) {
-		if parent.Err() == nil && t.ctx.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && negative != nil {
-			setServer(negativeServer)
+		if !errors.Is(parent.Err(), context.Canceled) && t.ctx.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && negative != nil {
+			setServer(negativeServer, negativePath)
 			return negative, nil
 		}
 		return nil, errors.Join(append(failures, ctx.Err())...)
@@ -143,6 +149,10 @@ func (t *RaceTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.
 		case r := <-results:
 			if err := ctx.Err(); err != nil {
 				return canceled()
+			}
+			var rcode dns.RcodeError
+			if r.err != nil && !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, context.DeadlineExceeded) && errors.As(r.err, &rcode) {
+				r.response, r.err = dns.FixedResponseStatus(message, int(rcode)), nil
 			}
 			if r.err == nil && r.response == nil {
 				r.err = E.New("empty DNS response")
@@ -158,15 +168,17 @@ func (t *RaceTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.
 			}
 			if response.Rcode == mDNS.RcodeSuccess {
 				if raceHasAnswer(response, message.Question[0].Qtype) {
-					setServer(r.actual)
+					setServer(r.actual, r.path)
 					return response, nil // cancel slower or failing private upstreams
 				}
 				negative = response
 				negativeServer = r.actual
+				negativePath = r.path
 			} else if response.Rcode == mDNS.RcodeNameError {
 				if negative == nil {
 					negative = response
 					negativeServer = r.actual
+					negativePath = r.path
 				}
 			} else {
 				failures = append(failures, E.Cause(dns.RcodeError(response.Rcode), r.server))
@@ -174,7 +186,7 @@ func (t *RaceTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.
 		}
 	}
 	if negative != nil {
-		setServer(negativeServer)
+		setServer(negativeServer, negativePath)
 		return negative, nil
 	}
 	return nil, errors.Join(failures...)
@@ -182,7 +194,7 @@ func (t *RaceTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.
 
 func raceHasAnswer(response *mDNS.Msg, queryType uint16) bool {
 	for _, answer := range response.Answer {
-		if queryType != mDNS.TypeA && queryType != mDNS.TypeAAAA || answer.Header().Rrtype == queryType {
+		if queryType == mDNS.TypeANY || answer.Header().Rrtype == queryType {
 			return true
 		}
 	}

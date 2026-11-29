@@ -138,3 +138,60 @@ func TestDNSManagementCloseFlushesLatestRequest(t *testing.T) {
 	require.Equal(t, uint16(54321), entries[0].Info.SourcePort)
 	require.Equal(t, "last request", entries[0].Info.Rule)
 }
+
+func TestDNSCleanupCannotResurrectExpiredMetadata(t *testing.T) {
+	c := diagnosticStore(t)
+	c.optimisticTimeout = 0
+	raw, err := new(dns.Msg).SetQuestion("expired.test.", dns.TypeA).Pack()
+	require.NoError(t, err)
+	for range 20 {
+		require.NoError(t, c.SaveDNSCache("server", "expired.test.", dns.TypeA, raw, time.Now().Add(-time.Hour)))
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = c.UpdateDNSCacheInfo("server", "expired.test.", dns.TypeA, adapter.DNSQueryInfo{LastUsed: time.Now()})
+		}()
+		go func() { defer wg.Done(); c.cleanupDNSCache() }()
+		wg.Wait()
+		waitDNSSaves(t, c)
+		_, _, exists := c.LoadDNSCache("server", "expired.test.", dns.TypeA)
+		require.False(t, exists)
+		require.Empty(t, c.DNSCacheInfo("server", "expired.test.", dns.TypeA).Rule)
+	}
+}
+
+func TestRDRCCleanupKeepsAnswerMetadata(t *testing.T) {
+	c := diagnosticStore(t)
+	require.NoError(t, c.SaveDNSCache("answer", "example.test.", dns.TypeA, []byte{1}, time.Now().Add(time.Hour)))
+	require.NoError(t, c.UpdateDNSCacheInfo("answer", "example.test.", dns.TypeA, adapter.DNSQueryInfo{Rule: "keep"}))
+	waitDNSSaves(t, c)
+	require.NoError(t, c.SaveRDRC("reject", "other.test.", dns.TypeA))
+	c.cleanupRDRC()
+	require.Equal(t, "keep", c.DNSCacheInfo("answer", "example.test.", dns.TypeA).Rule)
+}
+func TestClearRDRCFencesPendingWrites(t *testing.T) {
+	c := diagnosticStore(t)
+	for range 20 {
+		c.SaveRDRCAsync("server", "rejected.test.", dns.TypeA, c.logger)
+		require.NoError(t, c.ClearRDRC())
+		c.rdrcWorkers.Wait()
+		require.False(t, c.LoadRDRC("server", "rejected.test.", dns.TypeA))
+	}
+}
+func TestDNSCleanupDropsOrphanMetadataWithoutAnswers(t *testing.T) {
+	c := diagnosticStore(t)
+	require.NoError(t, c.update(func(tx *bbolt.Tx) error {
+		b, err := c.createBucket(tx, bucketDNSCacheInfo)
+		if err != nil {
+			return err
+		}
+		b, err = b.CreateBucketIfNotExists([]byte("orphan"))
+		if err != nil {
+			return err
+		}
+		return b.Put(dnsRecordKey("orphan.test.", dns.TypeA), []byte(`{"rule":"orphan"}`))
+	}))
+	c.cleanupDNSCache()
+	require.Empty(t, c.DNSCacheInfo("orphan", "orphan.test.", dns.TypeA).Rule)
+}

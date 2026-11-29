@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -12,9 +13,18 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
-func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, options option.HTTPClientOptions) (*ManagedTransport, error) {
+func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, options option.HTTPClientOptions) (result *ManagedTransport, err error) {
+	defer func() {
+		if result != nil && (options.Detour != "" || options.DefaultOutbound) {
+			result.updates = service.PtrFromContext[adapter.GroupUpdates](ctx)
+			if result.updates != nil {
+				result.revision, _ = result.updates.State()
+			}
+		}
+	}()
 	rawDialer, err := dialer.NewWithOptions(dialer.Options{
 		DiagnosticPurpose:       "internal",
 		Context:                 ctx,

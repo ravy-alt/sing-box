@@ -161,7 +161,7 @@ func (m *TransportManager) Create(ctx context.Context, logger log.ContextLogger,
 	// direct transports and cached DNS answers remain unaffected.
 	if updates := service.PtrFromContext[adapter.GroupUpdates](ctx); updates != nil {
 		switch transportType {
-		case C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeQUIC, C.DNSTypeHTTP3:
+		case C.DNSTypeUDP, C.DNSTypeTCP, C.DNSTypeTLS, C.DNSTypeHTTPS, C.DNSTypeQUIC, C.DNSTypeHTTP3, C.DNSTypeLocal, C.DNSTypeDHCP:
 			if referrer, ok := transport.(adapter.Referrer); ok {
 				outbounds, _ := referrer.References()
 				if len(outbounds) > 0 {

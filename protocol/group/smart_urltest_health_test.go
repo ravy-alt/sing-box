@@ -176,7 +176,7 @@ func TestSmartFirstWriteFailureInvalidatesOnce(t *testing.T) {
 	require.Len(t, s.health.failures, 1)
 }
 
-func TestSmartClosedOrCancelledUDPDoesNotTriggerFailureProbe(t *testing.T) {
+func TestSmartClosedOrDialCancelledUDPRetainsObservation(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "closed", true: "cancelled"}[cancelled], func(t *testing.T) {
 			s := healthFixture(t)
@@ -196,10 +196,10 @@ func TestSmartClosedOrCancelledUDPDoesNotTriggerFailureProbe(t *testing.T) {
 				}
 			}
 			s.health.expire(time.Now().Add(time.Second))
-			require.Empty(t, s.wake, "administrative closes and cancelled requests are not UDP failures")
+			require.NotEmpty(t, s.wake, "closing an unanswered session or finishing its dial context must not hide UDP loss")
 			require.Empty(t, s.health.pending)
 			cached, _, _ := s.cache.get(key, time.Now())
-			require.Equal(t, "node", cached, "ordinary teardown must retain destination affinity")
+			require.Empty(t, cached, "unanswered sessions invalidate destination affinity at the observation deadline")
 		})
 	}
 }

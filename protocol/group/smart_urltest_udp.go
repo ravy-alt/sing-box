@@ -6,6 +6,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 type smartProbeHealth struct {
@@ -44,7 +45,14 @@ func (s *SmartURLTest) probeHealth(outbound adapter.Outbound, network string) sm
 		health.tcp = h.Delay
 		health.tcpFailed = h.Delay == 0 && !health.udpRoute
 	}
-	if h := s.history.LoadUDPHistory(leaf.Tag(), *s.options.UDPTest); h != nil {
+	// Capabilities can change independently of cached observations (detours,
+	// selectors and provider refreshes). Never reuse an impossible UDP result.
+	udpSupported := adapter.CheckOutboundDialerNetwork(s.ctx, leaf, service.FromContext[adapter.OutboundManager](s.ctx), N.NetworkUDP) == nil
+	if health.udpRoute && !udpSupported {
+		health.tcpFailed = true
+		return health
+	}
+	if h := s.history.LoadUDPHistory(leaf.Tag(), *s.options.UDPTest); udpSupported && h != nil {
 		health.udpKnown = true
 		if h.Alive {
 			health.udp = h.Delay
@@ -67,7 +75,13 @@ func compareSmartHealth(a, b smartProbeHealth) int {
 	if tcp := a.rankDelay() - b.rankDelay(); tcp != 0 {
 		return tcp
 	}
-	return int(a.udp) - int(b.udp)
+	udpDelay := func(delay uint16) int {
+		if delay == 0 {
+			return 65536
+		}
+		return int(delay)
+	}
+	return udpDelay(a.udp) - udpDelay(b.udp)
 }
 
 func smartChooseHealthy(tags []string, health map[string]smartProbeHealth, current string, tolerance uint16) string {
@@ -88,9 +102,13 @@ func smartChooseHealthy(tags []string, health map[string]smartProbeHealth, curre
 		if old.tcp == 0 && candidate.tcp == 0 && old.udp == candidate.udp {
 			return current
 		} // No measurement yet: preserve startup affinity.
-		// Tolerance never retains a node whose UDP check failed or is unknown.
-		// For equal TCP delays, UDP latency breaks the tie.
-		if old.udp > 0 && old.tcp > 0 && candidate.tcp > 0 && old.tcp != candidate.tcp && uint32(old.tcp) <= uint32(candidate.tcp)+uint32(tolerance) {
+		// Apply hysteresis within each capability tier, including TCP-only nodes.
+		// Within the TCP tolerance, retain the current node even at equal TCP
+		// latency. With zero tolerance the UDP latency breaks exact TCP ties.
+		if compareSmartHealth(old, candidate) == 0 {
+			return current
+		}
+		if old.tcp > 0 && candidate.tcp > 0 && uint32(old.tcp) <= uint32(candidate.tcp)+uint32(tolerance) && (tolerance > 0 || compareSmartHealth(old, candidate) <= 0) {
 			return current
 		}
 	}
@@ -113,6 +131,9 @@ func (s *SmartURLTest) usableAffinity(network string, cached string, candidates 
 	a, b := s.probeHealth(previous, network), s.probeHealth(preferred, network)
 	if a.tcpFailed || a.tier() > b.tier() {
 		return false
+	}
+	if network == N.NetworkTCP {
+		return true
 	}
 	// A working TCP dial cannot validate UDP. Do not let its cached affinity
 	// undo a switch away from an unanswered UDP probe.
