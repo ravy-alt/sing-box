@@ -106,6 +106,7 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 	)
 	for range 2 {
 		conn, _, err = t.connection.Acquire(ctx, func(ctx context.Context) (*quic.Conn, error) {
+			ctx = adapter.WithContext(ctx, &adapter.InboundContext{OutboundTrace: adapter.NewOutboundTrace(nil)})
 			rawConn, err := t.dialer.DialContext(ctx, N.NetworkUDP, t.serverAddr)
 			if err != nil {
 				return nil, E.Cause(err, "dial UDP connection")
@@ -130,6 +131,11 @@ func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg,
 		})
 		if err != nil {
 			return nil, err
+		}
+		if metadata := adapter.ContextFrom(conn.Context()); metadata != nil {
+			if query := adapter.ContextFrom(ctx); query != nil {
+				query.OutboundTrace.SetTransport(t, metadata.OutboundTrace)
+			}
 		}
 		response, err = t.exchange(ctx, message, conn)
 		if err == nil {

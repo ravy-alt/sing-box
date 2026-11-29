@@ -83,7 +83,9 @@ func (o *HTTPClientOptions) UnmarshalJSON(content []byte) error {
 	if err != nil {
 		return err
 	}
-	options.Tag = ""
+	if options.Tag != "" {
+		return E.New("http_client references must use a string, not an object with tag")
+	}
 	*o = HTTPClientOptions(options)
 	return nil
 }

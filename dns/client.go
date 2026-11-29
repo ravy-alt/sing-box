@@ -302,7 +302,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 				return it.Option() == dns.EDNS0SUBNET
 			}))
 	message = c.prepareExchangeMessage(message, options)
-	disableCache := !isSimpleRequest || c.disableCache || options.DisableCache
+	disableCache := !isSimpleRequest || c.disableCache || options.DisableCache || transport.Type() == C.DNSTypeFakeIP
 	operation := &exchangeOperation{
 		generation:      c.cacheEpoch(),
 		parentTrace:     adapter.DNSQueryTraceFromContext(ctx),
@@ -370,8 +370,8 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 		operation.release()
 		return nil, nil, exchangeDone, E.New("DNS query loopback in transport[", contextTransport, "]")
 	}
+	ctx = adapter.ContextWithDNSTransportTag(interrupt.ContextWithIsExternalConnection(ctx, false), transport.Tag())
 	operation.ctx, operation.trace = adapter.ContextWithDNSQueryTrace(ctx)
-	operation.ctx = adapter.ContextWithDNSTransportTag(interrupt.ContextWithIsExternalConnection(operation.ctx, false), transport.Tag())
 	if !disableCache && responseChecker != nil && c.rdrc != nil {
 		rejected := c.rdrc.LoadRDRC(transport.Tag(), question.Name, question.Qtype)
 		if rejected {
@@ -395,7 +395,7 @@ func (c *Client) finishExchange(transport adapter.DNSTransport, operation *excha
 		}
 		if rejected {
 			if !disableCache && c.rdrc != nil {
-				c.rdrc.SaveRDRCAsync(transport.Tag(), question.Name, question.Qtype, c.logger)
+				c.saveRejected(transport.Tag(), question.Name, question.Qtype, operation.generation)
 			}
 			logRejectedResponse(c.logger, ctx, response)
 			return response, ErrResponseRejected
@@ -523,6 +523,9 @@ func (c *Client) ClearCache() {
 	c.cacheAccess.Lock()
 	defer c.cacheAccess.Unlock()
 	c.cacheGeneration++
+	if err := c.clearRejected(); err != nil && c.logger != nil {
+		c.logger.Warn("clear rejected DNS cache: ", err)
+	}
 	if c.cache != nil {
 		c.cache.Purge()
 	}
@@ -531,6 +534,22 @@ func (c *Client) ClearCache() {
 		if err != nil && c.logger != nil {
 			c.logger.Warn("clear DNS cache: ", err)
 		}
+	}
+}
+
+// Called while cacheAccess is held, alongside the answer-cache epoch change.
+func (c *Client) clearRejected() error {
+	if store, ok := c.rdrc.(interface{ ClearRDRC() error }); ok {
+		return store.ClearRDRC()
+	}
+	return nil
+}
+
+func (c *Client) saveRejected(transport, name string, qType uint16, generation uint64) {
+	c.cacheAccess.Lock()
+	defer c.cacheAccess.Unlock()
+	if generation == c.cacheGeneration && c.rdrc != nil {
+		c.rdrc.SaveRDRCAsync(transport, name, qType, c.logger)
 	}
 }
 
@@ -555,6 +574,7 @@ func (c *Client) storeCache(ctx context.Context, key dnsCacheKey, message *dns.M
 	if info.Purpose == "refresh" {
 		info = c.cacheInfoLocked(key)
 		info.Server = adapter.DNSQueryTraceFromContext(ctx).Server(key.transportTag)
+		info.DialerChain = adapter.DNSQueryTraceFromContext(ctx).DialerChain(ctx)
 	}
 	if c.dnsCache != nil {
 		packed, err := message.Pack()
@@ -583,7 +603,7 @@ func (c *Client) lookupToExchange(ctx context.Context, transport adapter.DNSTran
 		},
 		Question: []dns.Question{question},
 	}
-	disableCache := c.disableCache || options.DisableCache
+	disableCache := c.disableCache || options.DisableCache || transport.Type() == C.DNSTypeFakeIP
 	if !disableCache {
 		cachedAddresses, err := c.questionCache(ctx, transport, &message, options, responseChecker)
 		if err != ErrNotCached {
@@ -668,6 +688,9 @@ func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 	response := new(dns.Msg)
 	err := response.Unpack(rawMessage)
 	if err != nil {
+		if store, ok := c.dnsCache.(adapter.DNSCacheStoreAdmin); ok {
+			_ = store.DeleteDNSCache(key.persistentName(), key.Name, key.Qtype)
+		}
 		return nil, 0, false
 	}
 	if c.disableExpire {
@@ -678,6 +701,9 @@ func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 		if c.optimisticTimeout > 0 && timeNow.Before(expireAt.Add(c.optimisticTimeout)) {
 			normalizeTTL(response, 1)
 			return response, 0, true
+		}
+		if store, ok := c.dnsCache.(adapter.DNSCacheStoreAdmin); ok {
+			_ = store.DeleteDNSCache(key.persistentName(), key.Name, key.Qtype)
 		}
 		return nil, 0, false
 	}
@@ -724,8 +750,8 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 			timeout = c.timeout
 		}
 		ctx := adapter.ContextWithDNSQueryInfo(c.ctx, adapter.DNSQueryInfo{Purpose: "refresh"})
-		ctx, _ = adapter.ContextWithDNSQueryTrace(ctx)
 		ctx = adapter.ContextWithDNSTransportTag(ctx, transport.Tag())
+		ctx, _ = adapter.ContextWithDNSQueryTrace(ctx)
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		response, err := c.exchangeToTransport(ctx, transport, message)
@@ -747,7 +773,7 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 					c.logger.DebugContext(ctx, "optimistic refresh rejected for ", FqdnToDomain(key.Name))
 				}
 				if c.rdrc != nil {
-					c.rdrc.SaveRDRCAsync(transport.Tag(), key.Name, key.Qtype, c.logger)
+					c.saveRejected(transport.Tag(), key.Name, key.Qtype, generation)
 				}
 				return
 			}
@@ -797,7 +823,7 @@ func (c *Client) exchangeToTransport(ctx context.Context, transport adapter.DNST
 		return response, nil
 	}
 	var rcodeError RcodeError
-	if errors.As(err, &rcodeError) {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && errors.As(err, &rcodeError) {
 		return FixedResponseStatus(message, int(rcodeError)), nil
 	}
 	return nil, err
@@ -811,7 +837,7 @@ func (c *Client) exchangeToTransportAsync(ctx context.Context, transport adapter
 			return
 		}
 		var rcodeError RcodeError
-		if errors.As(err, &rcodeError) {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && errors.As(err, &rcodeError) {
 			callback(FixedResponseStatus(message, int(rcodeError)), nil)
 			return
 		}

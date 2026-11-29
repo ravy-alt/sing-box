@@ -27,13 +27,13 @@ func dnsRouter(s *Server) http.Handler {
 
 func queryDNS(s *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		name := r.URL.Query().Get("name")
+		name := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("name")))
 		qTypeStr := strings.ToUpper(r.URL.Query().Get("type"))
 		if qTypeStr == "" {
 			qTypeStr = "A"
 		}
 
-		if _, valid := dns.IsDomainName(dns.Fqdn(name)); !valid || strings.TrimSpace(name) == "" || len(name) > 253 {
+		if _, valid := dns.IsDomainName(dns.Fqdn(name)); !valid || strings.TrimSpace(name) == "" || len(dns.Fqdn(name)) > 254 || strings.ContainsAny(name, " \t\r\n") {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, newError("invalid domain name"))
 			return
@@ -72,6 +72,7 @@ func queryDNS(s *Server) func(w http.ResponseWriter, r *http.Request) {
 					return fmt.Errorf("DNS server not found: %s", tag)
 				}
 				options.Transport = transport
+				options.DisableCache = transport.Type() == C.DNSTypeFakeIP
 				options.DiagnosticRule = "manual-server"
 			}
 			var err error
@@ -105,7 +106,7 @@ func queryDNS(s *Server) func(w http.ResponseWriter, r *http.Request) {
 				"name": header.Name,
 				"type": header.Rrtype,
 				"TTL":  header.Ttl,
-				"data": rr.String()[len(header.String()):],
+				"data": strings.TrimPrefix(rr.String(), header.String()),
 			}
 		}
 

@@ -10,6 +10,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
 )
 
 var _ adapter.OutboundManager = (*Manager)(nil)
@@ -204,6 +205,13 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, inboundType, options)
 	if err != nil {
 		return err
+	}
+	if updates := service.PtrFromContext[adapter.GroupUpdates](ctx); updates != nil && len(outbound.Dependencies()) > 0 {
+		if mux, ok := outbound.(adapter.OutboundWithMultiplex); ok && mux.MultiplexEnabled() {
+			outbound = newGenerationOutbound(ctx, logger, updates, outbound, func(ctx context.Context) (adapter.Outbound, error) {
+				return m.registry.CreateOutbound(ctx, router, logger, tag, inboundType, options)
+			})
+		}
 	}
 	m.access.Lock()
 	defer m.access.Unlock()

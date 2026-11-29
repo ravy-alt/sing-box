@@ -118,7 +118,7 @@ type OpenConnectFormEntryOptions struct {
 }
 
 type OpenConnectDNSServerOptions struct {
-	Endpoint               string `json:"endpoint,omitempty"`
+	Endpoint               string `json:"endpoint,omitempty" reference:"outbound"`
 	AcceptDefaultResolvers bool   `json:"accept_default_resolvers,omitempty"`
 	AcceptSearchDomain     bool   `json:"accept_search_domain,omitempty"`
 }

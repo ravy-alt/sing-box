@@ -31,6 +31,7 @@ func (c *Client) cacheEpoch() uint64 {
 func (c *Client) queryInfo(ctx context.Context, server string, options adapter.DNSQueryOptions, cached bool) adapter.DNSQueryInfo {
 	info := adapter.DNSQueryInfoFromContext(adapter.CaptureDNSQueryInfo(ctx))
 	info.Server = adapter.DNSQueryTraceFromContext(ctx).Server(server)
+	info.DialerChain = adapter.DNSQueryTraceFromContext(ctx).DialerChain(ctx)
 	info.Rule = options.DiagnosticRule
 	if info.Rule == "" {
 		if options.Transport != nil {
@@ -63,6 +64,7 @@ func (c *Client) recordCacheUse(ctx context.Context, key dnsCacheKey, response *
 	if previous.Server != "" {
 		info.Server = previous.Server
 	}
+	info.DialerChain = previous.DialerChain
 	info.Hits = previous.Hits + 1
 	adapter.DNSQueryTraceFromContext(ctx).RecordWithUpdate(response, info, c.cacheInfoUpdate(key, info.LastUsed, generation))
 	if generation != c.cacheGeneration {
@@ -194,6 +196,25 @@ func (c *Client) DeleteDNSCacheEntries(id, server string) (int, error) {
 	// A single epoch prevents in-flight queries resurrecting cleared answers
 	// without retaining an unbounded collection of tombstones.
 	c.cacheGeneration++
+	if id == "" && server == "" {
+		if err := c.clearRejected(); err != nil {
+			return 0, err
+		}
+	}
+	if store, ok := c.dnsCache.(adapter.DNSCacheStoreAdmin); ok {
+		records, err := store.ListDNSCache()
+		if err != nil {
+			return 0, err
+		}
+		for _, record := range records {
+			key := cacheRecordKey(record)
+			if key.scope == c.cacheScope {
+				if _, exists := values[key]; !exists {
+					values[key] = nil
+				}
+			}
+		}
+	}
 	records := []adapter.DNSCacheRecord{}
 	for key := range values {
 		if id != "" && key.id() != id || server != "" && key.transportTag != server {

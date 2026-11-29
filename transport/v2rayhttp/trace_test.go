@@ -107,3 +107,38 @@ func TestHTTP2AndGRPCReusePreserveActualTransportTrace(t *testing.T) {
 		})
 	}
 }
+
+type failedTransportDialer struct{ calls atomic.Int32 }
+
+func (d *failedTransportDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	d.calls.Add(1)
+	return nil, errors.New("relay unavailable")
+}
+func (d *failedTransportDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("unused")
+}
+func TestHTTP2AndGRPCFailBeforeReturningConnection(t *testing.T) {
+	for _, kind := range []string{"http2", "grpc"} {
+		t.Run(kind, func(t *testing.T) {
+			dialer := new(failedTransportDialer)
+			address := M.ParseSocksaddr("127.0.0.1:443")
+			config, err := tls.NewClient(context.Background(), logger.NOP(), "127.0.0.1", option.OutboundTLSOptions{Enabled: true, Insecure: true})
+			require.NoError(t, err)
+			var client adapter.V2RayClientTransport
+			if kind == "http2" {
+				client, err = v2rayhttp.NewClient(context.Background(), dialer, address, option.V2RayHTTPOptions{}, config)
+				require.NoError(t, err)
+			} else {
+				client = v2raygrpclite.NewClient(context.Background(), dialer, address, option.V2RayGRPCOptions{}, config)
+			}
+			defer client.Close()
+			conn, err := client.DialContext(context.Background())
+			if conn != nil {
+				conn.Close()
+			}
+			require.ErrorContains(t, err, "relay unavailable", "an asynchronous dead dial must not win Smart fallback racing")
+			require.Nil(t, conn)
+			require.Positive(t, dialer.calls.Load())
+		})
+	}
+}

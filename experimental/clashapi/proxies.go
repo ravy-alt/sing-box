@@ -75,7 +75,7 @@ func proxyInfo(server *Server, detour adapter.Outbound, links ...string) *badjso
 	if member, ok := detour.(adapter.ProvidedOutbound); ok {
 		info.Put("provider-name", adapter.OutboundDisplayName(server.ctx, member.ProviderTag()))
 	}
-	info.Put("udp", common.Contains(detour.Network(), N.NetworkUDP))
+	info.Put("udp", adapter.CheckOutboundDialerNetwork(server.ctx, detour, server.outbound, N.NetworkUDP) == nil)
 	link := urltest.OutboundTestURL(detour)
 	if len(links) > 0 && links[0] != "" {
 		link = urltest.NormalizeURL(links[0])
@@ -294,7 +294,7 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 
 		measurement := probeWithDeadline(server.probeContext(ctx), url, proxy)
 		delay, err := measurement.Delay, measurement.Err
-		defer func() {
+		func() {
 			if ctx.Err() == context.Canceled {
 				return
 			}

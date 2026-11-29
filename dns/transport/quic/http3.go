@@ -44,7 +44,7 @@ type HTTP3Transport struct {
 	serverAddr      M.Socksaddr
 	tlsConfig       *tls.STDConfig
 	transportAccess sync.Mutex
-	transport       *http3.Transport
+	transport       *http3DNSPool
 }
 
 func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
@@ -54,7 +54,7 @@ func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options
 	}
 	tlsOptions := common.PtrValueOrDefault(options.TLS)
 	tlsOptions.Enabled = true
-	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, tlsOptions)
+	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{Context: ctx, Logger: logger, ServerAddress: options.Server, Options: tlsOptions, DomainResolver: options.DomainResolver, DirectResolver: true})
 	if err != nil {
 		return nil, err
 	}
@@ -111,28 +111,81 @@ func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options
 	return t, nil
 }
 
-func (t *HTTP3Transport) newTransport() *http3.Transport {
-	return &http3.Transport{
-		Dial: func(ctx context.Context, _ string, _ *tls.STDConfig, cfg *quic.Config) (*quic.Conn, error) {
-			conn, dialErr := t.dialer.DialContext(ctx, N.NetworkUDP, t.serverAddr)
-			if dialErr != nil {
-				return nil, dialErr
-			}
-			quicConn, dialErr := quic.DialEarlyConn(ctx, conn, t.tlsConfig, cfg)
-			if dialErr != nil {
-				conn.Close()
-				return nil, dialErr
-			}
-			// quic-go does not take ownership of the packet conn passed to
-			// DialEarly: when the connection ends it only stops reading.
-			go func() {
-				<-quicConn.Context().Done()
-				conn.Close()
-			}()
-			return quicConn, nil
-		},
+// Own the HTTP/3 session so every request can retain its actual dial trace.
+// http3.Transport's GotConn exposes only addresses, which cannot identify
+// multiplexed proxy sessions reliably.
+type http3DNSClient struct {
+	*http3.ClientConn
+	trace *adapter.OutboundTrace
+}
+type http3DNSPool struct {
+	pool *transport.ConnPool[*http3DNSClient]
+	dial func(context.Context) (*http3DNSClient, error)
+}
+type http3DNSBody struct {
+	io.ReadCloser
+	once    sync.Once
+	release func()
+}
+
+func (b *http3DNSBody) Close() error { err := b.ReadCloser.Close(); b.once.Do(b.release); return err }
+func (t *HTTP3Transport) newTransport() *http3DNSPool {
+	p := &http3DNSPool{pool: transport.NewConnPool(transport.ConnPoolOptions[*http3DNSClient]{
+		Mode:    transport.ConnPoolSingle,
+		IsAlive: func(c *http3DNSClient) bool { return c != nil && c.Context().Err() == nil },
+		Close:   func(c *http3DNSClient, _ error) { _ = c.CloseWithError(0, "") },
+	})}
+	p.dial = func(ctx context.Context) (*http3DNSClient, error) {
+		trace := adapter.NewOutboundTrace(nil)
+		ctx = adapter.WithContext(ctx, &adapter.InboundContext{OutboundTrace: trace})
+		conn, err := t.dialer.DialContext(ctx, N.NetworkUDP, t.serverAddr)
+		if err != nil {
+			return nil, err
+		}
+		session, err := quic.DialEarlyConn(ctx, conn, t.tlsConfig, &quic.Config{EnableDatagrams: true})
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		go func() { <-session.Context().Done(); conn.Close() }()
+		client := (&http3.Transport{}).NewClientConn(session)
+		return &http3DNSClient{client, trace}, nil
+	}
+	return p
+}
+func (p *http3DNSPool) RoundTrip(request *http.Request) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		conn, _, err := p.pool.Acquire(request.Context(), p.dial)
+		if err != nil {
+			return nil, err
+		}
+		if metadata := adapter.ContextFrom(request.Context()); metadata != nil {
+			metadata.OutboundTrace.SetTransport(p, conn.trace)
+		}
+		response, err := conn.RoundTrip(request)
+		if err == nil {
+			response.Body = &http3DNSBody{ReadCloser: response.Body, release: func() { p.pool.Release(conn, true) }}
+			return response, nil
+		}
+		if request.Context().Err() != nil {
+			p.pool.Release(conn, true)
+			return nil, err
+		}
+		p.pool.Release(conn, false)
+		if attempt != 0 || request.GetBody == nil {
+			return nil, err
+		}
+		// DNS queries are replayable. Retry once on a new session after a
+		// GOAWAY, rejected stream or connection failure, as Transport did.
+		body, bodyErr := request.GetBody()
+		if bodyErr != nil {
+			return nil, bodyErr
+		}
+		request = request.Clone(request.Context())
+		request.Body = body
 	}
 }
+func (p *http3DNSPool) Close() error { return p.pool.Close() }
 
 func (t *HTTP3Transport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {

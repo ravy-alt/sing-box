@@ -584,7 +584,7 @@ func (s *SmartURLTest) probe(outbound adapter.Outbound) urltest.Result {
 	// Keep capacity until the actual operation exits, even if it ignores cancellation.
 	select {
 	case s.probeSlots <- struct{}{}:
-	default:
+	case <-ctx.Done():
 		// Local capacity exhaustion is not an observation about this node.
 		failure.Outbound = ""
 		failure.Err = errSmartDialCapacity

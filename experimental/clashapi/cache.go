@@ -35,9 +35,16 @@ func flushFakeip(ctx context.Context) func(w http.ResponseWriter, r *http.Reques
 
 func flushDNS(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
-		if dnsRouter != nil {
-			dnsRouter.ClearCache()
+		server := &Server{dnsRouter: service.FromContext[adapter.DNSRouter](ctx), outbound: service.FromContext[adapter.OutboundManager](ctx)}
+		if err := server.visitDNS(func(_ string, router adapter.DNSRouter) error {
+			if router != nil {
+				router.ClearCache()
+			}
+			return nil
+		}); err != nil {
+			render.Status(r, http.StatusInternalServerError)
+			render.JSON(w, r, newError(err.Error()))
+			return
 		}
 		render.NoContent(w, r)
 	}

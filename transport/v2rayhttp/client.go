@@ -136,6 +136,13 @@ func (c *Client) dialHTTP(ctx context.Context) (net.Conn, error) {
 
 func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	pipeInReader, pipeInWriter := io.Pipe()
+	established := make(chan error, 1)
+	completeDial := func(err error) {
+		select {
+		case established <- err:
+		default:
+		}
+	}
 	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	request := &http.Request{
 		Method: c.method,
@@ -143,7 +150,7 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 		URL:    &c.requestURL,
 		Header: c.headers.Clone(),
 	}
-	request = request.WithContext(httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { adapter.TraceTransportConn(ctx, info.Conn, c) }}))
+	request = request.WithContext(httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { adapter.TraceTransportConn(ctx, info.Conn, c) }, WroteHeaders: func() { completeDial(nil) }}))
 	switch hostLen := len(c.host); hostLen {
 	case 0:
 		// https://github.com/v2fly/v2ray-core/blob/master/transport/internet/http/config.go#L13
@@ -167,12 +174,14 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 	var handshakeTimedOut atomic.Bool
 	handshakeTimer := time.AfterFunc(handshakeTimeout, func() {
 		handshakeTimedOut.Store(true)
+		completeDial(os.ErrDeadlineExceeded)
 		cancel()
 	})
 	go func() {
 		response, err := c.transport.Load().RoundTrip(request)
 		handshakeTimer.Stop()
 		if err != nil {
+			completeDial(err)
 			if handshakeTimedOut.Load() {
 				err = os.ErrDeadlineExceeded
 			}
@@ -184,7 +193,21 @@ func (c *Client) dialHTTP2(ctx context.Context) (net.Conn, error) {
 			conn.Setup(response.Body, nil)
 		}
 	}()
-	return conn, nil
+	select {
+	case err := <-established:
+		if err == nil && ctx.Err() == nil {
+			handshakeTimer.Stop()
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		conn.Close()
+		return nil, err
+	case <-ctx.Done():
+		conn.Close()
+		return nil, ctx.Err()
+	}
 }
 
 func (c *Client) MultiplexEnabled() bool {

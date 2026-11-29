@@ -20,6 +20,8 @@ func (c *CacheFile) RDRCTimeout() time.Duration {
 }
 
 func (c *CacheFile) LoadRDRC(transportName string, qName string, qType uint16) (rejected bool) {
+	c.rdrcWriteAccess.Lock()
+	defer c.rdrcWriteAccess.Unlock()
 	c.saveRDRCAccess.RLock()
 	rejected, cached := c.saveRDRC[saveCacheKey{transportName, qName, qType}]
 	c.saveRDRCAccess.RUnlock()
@@ -42,6 +44,10 @@ func (c *CacheFile) LoadRDRC(transportName string, qName string, qType uint16) (
 		}
 		content := bucket.Get(key)
 		if content == nil {
+			return nil
+		}
+		if len(content) != 8 {
+			deleteCache = true
 			return nil
 		}
 		expiresAt := time.Unix(int64(binary.BigEndian.Uint64(content)), 0)
@@ -72,6 +78,12 @@ func (c *CacheFile) LoadRDRC(transportName string, qName string, qType uint16) (
 }
 
 func (c *CacheFile) SaveRDRC(transportName string, qName string, qType uint16) error {
+	c.rdrcWriteAccess.Lock()
+	defer c.rdrcWriteAccess.Unlock()
+	return c.saveRDRCRecord(transportName, qName, qType)
+}
+
+func (c *CacheFile) saveRDRCRecord(transportName string, qName string, qType uint16) error {
 	expiresAt := buf.Get(8)
 	defer buf.Put(expiresAt)
 	binary.BigEndian.PutUint64(expiresAt, uint64(time.Now().Add(c.rdrcTimeout).Unix()))
@@ -95,10 +107,25 @@ func (c *CacheFile) SaveRDRC(transportName string, qName string, qType uint16) e
 func (c *CacheFile) SaveRDRCAsync(transportName string, qName string, qType uint16, logger logger.Logger) {
 	saveKey := saveCacheKey{transportName, qName, qType}
 	c.saveRDRCAccess.Lock()
+	if c.rdrcClosing || c.saveRDRC[saveKey] {
+		c.saveRDRCAccess.Unlock()
+		return
+	}
+	generation := c.rdrcGeneration
 	c.saveRDRC[saveKey] = true
+	c.rdrcWorkers.Add(1)
 	c.saveRDRCAccess.Unlock()
 	go func() {
-		err := c.SaveRDRC(transportName, qName, qType)
+		defer c.rdrcWorkers.Done()
+		c.rdrcWriteAccess.Lock()
+		defer c.rdrcWriteAccess.Unlock()
+		c.saveRDRCAccess.RLock()
+		current := generation == c.rdrcGeneration
+		c.saveRDRCAccess.RUnlock()
+		if !current {
+			return
+		}
+		err := c.saveRDRCRecord(transportName, qName, qType)
 		if err != nil {
 			logger.Warn("save RDRC: ", err)
 		}

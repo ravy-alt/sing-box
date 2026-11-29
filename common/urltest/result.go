@@ -3,6 +3,7 @@ package urltest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -52,6 +53,9 @@ func ResolveNetwork(outbound adapter.Outbound, network string) (adapter.Outbound
 			return outbound, nil
 		}
 		outbound = group.Selected(network)
+		if outbound == nil && network == N.NetworkUDP && len(group.All()) > 0 {
+			return nil, fmt.Errorf("%w: group has no selected UDP outbound", adapter.ErrOutboundNetworkUnsupported)
+		}
 	}
 	return nil, errors.New("URL test group has no selected outbound")
 }
@@ -83,6 +87,39 @@ func (s *HistoryStorage) LoadOutboundNetworkHistory(outbound adapter.Outbound, l
 		return s.LoadURLTestHistory(leaf.Tag(), link)
 	}
 	return nil
+}
+
+// Shared capacity bounds unfinished dials even when a transport ignores cancellation.
+var tcpProbeSlots = make(chan struct{}, 256)
+
+func BoundedURLTestWithResult(ctx context.Context, link string, outbound adapter.Outbound) Result {
+	failure := Result{URL: NormalizeURL(link), Started: time.Now(), Via: outbound.Tag()}
+	select {
+	case tcpProbeSlots <- struct{}{}:
+	case <-ctx.Done():
+		failure.Err = ctx.Err()
+		return failure
+	}
+	// Attribute timeout only after a leaf has been selected and a slot acquired.
+	leaf, err := Resolve(outbound)
+	if err != nil {
+		<-tcpProbeSlots
+		failure.Err = err
+		return failure
+	}
+	failure.Outbound = leaf.Tag()
+	done := make(chan Result, 1)
+	go func() {
+		defer func() { <-tcpProbeSlots }()
+		done <- URLTestWithResult(ctx, link, leaf)
+	}()
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		failure.Err = ctx.Err()
+		return failure
+	}
 }
 
 func URLTestWithResult(ctx context.Context, link string, outbound adapter.Outbound) Result {

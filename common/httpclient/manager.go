@@ -72,6 +72,12 @@ func (m *Manager) NewDownloadTransport(ctx context.Context, logger logger.Contex
 		resolved = *options
 	} else if m.defaultTag != "" {
 		resolved.Tag = m.defaultTag
+	} else if m.defaultTransportFallback != nil {
+		transport, err := m.defaultTransportFallback()
+		if err != nil {
+			return nil, nil, err
+		}
+		return transport, transport.close, nil
 	} else {
 		resolved.DefaultOutbound = true
 	}
@@ -82,6 +88,8 @@ func (m *Manager) NewDownloadTransport(ctx context.Context, logger logger.Contex
 			return nil, nil, E.New("http_client not found: ", tag)
 		}
 		resolved = define.Options()
+		// Named clients inherit defaults from their declaration scope.
+		ctx = m.ctx
 	}
 	transport, err := NewTransport(ctx, logger, tag, resolved)
 	if err != nil {
@@ -94,6 +102,26 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage == adapter.StartStateInitialize {
 		scope.Add(m.close)
 		return nil
+	}
+	if stage == adapter.StartStateStarted {
+		if updates := service.PtrFromContext[adapter.GroupUpdates](m.ctx); updates != nil {
+			go func() {
+				for {
+					_, changed := updates.State()
+					m.access.Lock()
+					transports := append([]*ManagedTransport(nil), m.managedTransports...)
+					m.access.Unlock()
+					for _, transport := range transports {
+						transport.retireChangedGeneration()
+					}
+					select {
+					case <-scope.Context().Done():
+						return
+					case <-changed:
+					}
+				}
+			}()
+		}
 	}
 	if stage != adapter.StartStateStart {
 		return nil
@@ -138,7 +166,7 @@ func (m *Manager) ResolveTransport(ctx context.Context, logger logger.ContextLog
 			}
 			resolvedOptions := define.Options()
 			resolvedOptions.ResolveOnDetour = true
-			transport, err := NewTransport(ctx, logger, options.Tag, resolvedOptions)
+			transport, err := NewTransport(m.ctx, logger, options.Tag, resolvedOptions)
 			if err != nil {
 				return nil, err
 			}

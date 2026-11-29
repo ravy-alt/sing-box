@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	mDNS "github.com/miekg/dns"
@@ -57,6 +58,7 @@ type queryMultiplexer struct {
 type multiplexConn struct {
 	net.Conn
 	readEpoch atomic.Uint64
+	trace     *adapter.OutboundTrace
 }
 
 type queryMultiplexerReadError struct {
@@ -217,7 +219,8 @@ func (m *queryMultiplexer) maybeStartProbe(ctx context.Context, message *mDNS.Ms
 	m.lastProbeTime = time.Now()
 	epoch := m.probeEpoch
 	m.probeAccess.Unlock()
-	go m.runReuseProbe(context.WithoutCancel(ctx), message.Question[0].Name, epoch)
+	probeCtx, _ := adapter.ContextWithDNSQueryTrace(context.WithoutCancel(ctx))
+	go m.runReuseProbe(probeCtx, message.Question[0].Name, epoch)
 }
 
 func (m *queryMultiplexer) runReuseProbe(ctx context.Context, questionName string, epoch uint32) {
@@ -319,6 +322,9 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 			callback(nil, err)
 			return
 		}
+		if metadata := adapter.ContextFrom(ctx); metadata != nil {
+			metadata.OutboundTrace.SetTransport(m, conn.trace)
+		}
 		if created {
 			go m.recvLoop(conn)
 		}
@@ -347,11 +353,13 @@ func (m *queryMultiplexer) exchangeAsync(ctx context.Context, message *mDNS.Msg,
 }
 
 func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error) {
+	trace := adapter.NewOutboundTrace(nil)
+	ctx = adapter.WithContext(ctx, &adapter.InboundContext{OutboundTrace: trace})
 	conn, err := m.options.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &multiplexConn{Conn: conn}, nil
+	return &multiplexConn{Conn: conn, trace: trace}, nil
 }
 
 func (m *queryMultiplexer) register(ctx context.Context, connCtx context.Context, conn *multiplexConn, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) (uint16, error) {

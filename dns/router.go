@@ -1542,7 +1542,9 @@ func (r *Router) ClearCache() {
 	if r.platformInterface != nil {
 		r.platformInterface.ClearDNSCache()
 	}
-	service.FromContext[adapter.NetworkManager](r.ctx).FlushSystemDNSCache()
+	if network := service.FromContext[adapter.NetworkManager](r.ctx); network != nil {
+		network.FlushSystemDNSCache()
+	}
 	if r.dnsReverseMapping != nil {
 		r.dnsReverseMapping.Purge()
 	}

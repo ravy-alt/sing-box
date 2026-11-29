@@ -32,7 +32,16 @@ func (r *Router) DNSCacheEntries() ([]adapter.DNSCacheEntry, error) {
 
 func (r *Router) DeleteDNSCacheEntries(id, server string) (int, error) {
 	if client, ok := r.client.(adapter.DNSCacheInspector); ok {
-		return client.DeleteDNSCacheEntries(id, server)
+		count, err := client.DeleteDNSCacheEntries(id, server)
+		if err == nil && id == "" && server == "" {
+			if r.dnsReverseMapping != nil {
+				r.dnsReverseMapping.Purge()
+			}
+			if r.dnsECHPublicNames != nil {
+				r.dnsECHPublicNames.Purge()
+			}
+		}
+		return count, err
 	}
 	return 0, fmt.Errorf("DNS cache inspection unavailable")
 }
@@ -94,7 +103,12 @@ func (r *Router) DNSServers() ([]adapter.DNSServerInfo, error) {
 }
 
 func (r *Router) DNSTransport(tag string) (adapter.DNSTransport, bool) {
-	return r.transport.Transport(tag)
+	transport, found := r.transport.Transport(tag)
+	// Internal rule-router transports are not directly queryable upstreams.
+	if found && transport.Type() == "subscription" {
+		return nil, false
+	}
+	return transport, found
 }
 
 func (r *Router) completeDNSRule(ctx context.Context, result exchangeWithRulesResult, rule string) {

@@ -72,6 +72,7 @@ type Subscription struct {
 	closed                bool
 	wg                    sync.WaitGroup
 	testCalls             sync.WaitGroup
+	testGate              chan struct{}
 	interrupt             *interrupt.Group
 	history               *urltest.HistoryStorage
 }
@@ -79,9 +80,6 @@ type Subscription struct {
 func New(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SubscriptionOutboundOptions) (adapter.Outbound, error) {
 	if err := options.OverrideDialer.Validate(); err != nil {
 		return nil, err
-	}
-	if options.OverrideDialer != nil && options.OverrideDialer.DomainResolver != nil && !externalReferenceExists(ctx, "dns_server", options.OverrideDialer.DomainResolver.Server) {
-		return nil, E.New("override_dialer.domain_resolver not found in the declaring scope: ", options.OverrideDialer.DomainResolver.Server)
 	}
 	u, err := url.Parse(options.URL)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -142,7 +140,7 @@ func New(ctx context.Context, router adapter.Router, logger log.ContextLogger, t
 	importDependencies := slices.DeleteFunc(groupmembers.Dependencies(nil, options.Import, options.EmptyFallback), func(dependency string) bool { return ownsMember(tag, dependency) })
 	s := &Subscription{updatesCtx: updatesCtx, cancelUpdates: cancelUpdates, dependencies: coordinator, parent: parent, autoTest: autoTest,
 		Adapter: outbound.NewAdapter(C.TypeSubscription, tag, []string{N.NetworkTCP, N.NetworkUDP}, importDependencies),
-		ctx:     ctx, cancel: cancel, router: router, logger: logger, options: options, refreshGate: make(chan struct{}, 1), testWake: make(chan struct{}, 1), updateWake: make(chan struct{}, 1),
+		ctx:     ctx, cancel: cancel, router: router, logger: logger, options: options, refreshGate: make(chan struct{}, 1), testGate: make(chan struct{}, 1), testWake: make(chan struct{}, 1), updateWake: make(chan struct{}, 1),
 		status: adapter.SubscriptionStatus{Name: tag, TestURL: options.TestURL}, interrupt: interrupt.NewGroup(),
 		history: service.PtrFromContext[urltest.HistoryStorage](ctx),
 	}
@@ -171,6 +169,9 @@ func (s *Subscription) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	case adapter.StartStateInitialize:
 		scope.Add(s.close)
 	case adapter.StartStateStart:
+		if err := s.validateReferences(); err != nil {
+			return err
+		}
 		return s.members.Validate(true)
 	case adapter.StartStateStarted:
 		if status := s.Status(); !status.Ready {
@@ -263,8 +264,17 @@ func (s *Subscription) reconcileMembers() *groupmembers.Snapshot {
 			*selected = members.Tags[0]
 		}
 	}
-	if s.selectionBootstrapped && s.selectedTCP != "" {
-		s.selectionInitialized = true
+	if !s.selectionInitialized && s.selectionBootstrapped && s.selectedTCP != "" {
+		preferred := s.initialSelected
+		if preferred == "" {
+			preferred = s.options.Default
+			if slices.Contains(members.Tags, memberTag(s.Tag(), preferred)) {
+				preferred = memberTag(s.Tag(), preferred)
+			}
+		}
+		// Keep a persisted/default choice pending while only fallback members
+		// are available during an offline bootstrap.
+		s.selectionInitialized = preferred == "" || s.selectedTCP == preferred
 	}
 	return members
 }
@@ -515,6 +525,56 @@ func (m *member) Type() string {
 	_ = m.control(func(o adapter.Outbound) error { kind = o.Type(); return nil })
 	return kind
 }
+func (m *member) MultiplexEnabled() bool {
+	enabled := false
+	_ = m.control(func(o adapter.Outbound) error {
+		if mux, ok := o.(adapter.OutboundWithMultiplex); ok {
+			enabled = mux.MultiplexEnabled()
+		}
+		return nil
+	})
+	return enabled
+}
+
+// Public handles let the host's reference manager retire unselected private pools.
+func (m *member) References() (tags []string) {
+	_ = m.control(func(o adapter.Outbound) error {
+		if r, ok := o.(adapter.Referrer); ok {
+			tags = r.References()
+		} else {
+			tags = o.Dependencies()
+		}
+		tags = slices.Clone(tags)
+		return nil
+	})
+	return
+}
+func (m *member) SetKeepIdleConnections(keep bool) {
+	_ = m.control(func(o adapter.Outbound) error {
+		if k, ok := o.(adapter.IdleConnectionKeeper); ok {
+			k.SetKeepIdleConnections(keep)
+		}
+		return nil
+	})
+}
+func (m *member) CloseIdleConnections() {
+	_ = m.control(func(o adapter.Outbound) error {
+		if k, ok := o.(adapter.IdleConnectionKeeper); ok {
+			k.CloseIdleConnections()
+		}
+		return nil
+	})
+}
+func (s *Subscription) References() []string {
+	var tags []string
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		if selected := s.Selected(network); selected != nil && !slices.Contains(tags, selected.Tag()) {
+			tags = append(tags, selected.Tag())
+		}
+	}
+	return tags
+}
+
 func (m *member) Network() []string { return outboundNetworks(m, make(map[string]bool)) }
 
 // Never hold a provider mutex while invoking another group's Network method.
@@ -753,7 +813,7 @@ func (s *Subscription) Refresh(ctx context.Context) error {
 	defer stop()
 	defer cancel()
 	err := s.fetch(ctx, s.options.HTTPClient)
-	if err != nil && s.options.BootstrapHTTPClient != nil && ctx.Err() == nil {
+	if adapter.IsSubscriptionDownloadError(err) && s.options.BootstrapHTTPClient != nil && ctx.Err() == nil {
 		s.logger.Debug("subscription download failed; trying configured bootstrap client: ", err)
 		fallbackErr := s.fetch(ctx, s.options.BootstrapHTTPClient)
 		// A failed fallback download must not hide a validation error in the

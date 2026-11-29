@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -46,6 +47,7 @@ func (s *SmartURLTest) connect(ctx context.Context, network string, destination 
 	}
 	snapshot, candidates, best := s.ranked(network)
 	if len(candidates) == 0 {
+		s.requestTest()
 		return smartDialResult{smartAttemptResult: smartAttemptResult{err: fmt.Errorf("smart-urltest: no %s candidates", network)}}
 	}
 	metadata := adapter.InboundContext{Destination: destination}
@@ -53,7 +55,7 @@ func (s *SmartURLTest) connect(ctx context.Context, network string, destination 
 		metadata = *original
 		// A smart group used as a detour is choosing a route to the proxy
 		// server, not to the original application destination.
-		if original.Destination != destination {
+		if original.Destination != destination && !(original.Destination.IsFqdn() && destination.IsIP() && original.Destination.Port == destination.Port && slices.Contains(original.DestinationAddresses, destination.Addr)) {
 			metadata.Domain = ""
 			metadata.Destination = destination
 		}
@@ -104,6 +106,8 @@ func (s *SmartURLTest) connect(ctx context.Context, network string, destination 
 	if ctx.Err() != nil || s.ctx.Err() != nil {
 		return result
 	}
+	// Health may have changed during the first attempt. Re-rank before racing.
+	_, candidates, _ = s.ranked(network)
 	var alternatives []adapter.Outbound
 	for _, candidate := range candidates {
 		if candidate.Tag() != initial.Tag() {

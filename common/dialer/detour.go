@@ -66,6 +66,10 @@ func (d *DetourDialer) init() {
 	} else {
 		dialer = d.outboundManager.Default()
 	}
+	if dialer == nil {
+		d.initErr = E.New("missing default outbound")
+		return
+	}
 	if !d.defaultOutbound && !d.disableEmptyDirectCheck {
 		if directDialer, isDirect := dialer.(DirectDialer); isDirect {
 			if directDialer.IsEmpty() {

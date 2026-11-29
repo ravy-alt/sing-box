@@ -463,6 +463,7 @@ func parseDocument(ctx context.Context, provider string, content []byte, members
 				return nil, err
 			}
 			nested.HTTPClient, nested.BootstrapHTTPClient = download.HTTPClient, download.BootstrapHTTPClient
+			nested.OverrideDialer = download.OverrideDialer
 			continue
 		}
 		if err := prepareImportedDialer(ctx, outbound.Options, "outbound:"+outbound.Tag, defaultResolver, d.resolverTag, graph, rewrite, overrides); err != nil {

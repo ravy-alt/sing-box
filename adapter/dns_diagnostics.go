@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +19,7 @@ type DNSQueryInfo struct {
 	Purpose         string    `json:"purpose,omitempty"`
 	Rule            string    `json:"rule,omitempty"`
 	Server          string    `json:"server,omitempty"`
+	DialerChain     []string  `json:"dialerChain,omitempty"`
 	Cached          bool      `json:"cached"`
 	LastUsed        time.Time `json:"lastUsed"`
 	Hits            uint64    `json:"hits"`
@@ -124,12 +126,17 @@ type DNSQueryTrace struct {
 	responses map[*dns.Msg]DNSQueryInfo
 	updates   map[*dns.Msg]func(DNSQueryInfo)
 	server    string
+	path      *OutboundTrace
 }
 
 type dnsQueryTraceKey struct{}
 
 func ContextWithDNSQueryTrace(ctx context.Context) (context.Context, *DNSQueryTrace) {
+	ctx = CaptureDNSQueryInfo(ctx)
 	trace := &DNSQueryTrace{responses: make(map[*dns.Msg]DNSQueryInfo), updates: make(map[*dns.Msg]func(DNSQueryInfo))}
+	ctx, metadata := ExtendContext(ctx)
+	metadata.OutboundTrace = NewOutboundTrace(nil)
+	trace.path = metadata.OutboundTrace
 	return context.WithValue(ctx, dnsQueryTraceKey{}, trace), trace
 }
 
@@ -201,9 +208,9 @@ func (t *DNSQueryTrace) Complete(response *dns.Msg, fallback DNSQueryInfo, rule 
 	if !found {
 		info = fallback
 	}
-	if info.Rule != "" && info.Rule != rule {
+	if info.Rule != "" && info.Rule != rule && !strings.HasPrefix(info.Rule, rule+" / ") {
 		info.Rule += " → " + rule
-	} else {
+	} else if info.Rule == "" || !strings.HasPrefix(info.Rule, rule+" / ") {
 		info.Rule = rule
 	}
 	t.responses[response] = info
@@ -213,4 +220,28 @@ func (t *DNSQueryTrace) Complete(response *dns.Msg, fallback DNSQueryInfo, rule 
 	if update != nil {
 		update(info)
 	}
+}
+
+// The trace contains the route used by the winning query, including a reused
+// connection's original route rather than the group's current selection.
+func (t *DNSQueryTrace) SetDialerTrace(path *OutboundTrace) {
+	if t != nil && t.path != nil {
+		t.path.Commit(path)
+	}
+}
+func (t *DNSQueryTrace) DialerTrace() *OutboundTrace {
+	if t == nil {
+		return nil
+	}
+	return t.path
+}
+func (t *DNSQueryTrace) DialerChain(ctx context.Context) []string {
+	if t == nil {
+		return nil
+	}
+	var chain []string
+	for _, node := range t.path.Chain() {
+		chain = append(chain, OutboundDisplayName(ctx, node.Tag()))
+	}
+	return chain
 }

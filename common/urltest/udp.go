@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -104,6 +105,9 @@ func UDPTestWithResult(parent context.Context, options option.UDPTestOptions, ou
 	leaf, err := ResolveNetwork(outbound, N.NetworkUDP)
 	if err != nil {
 		r.Err = err
+		if errors.Is(err, adapter.ErrOutboundNetworkUnsupported) {
+			r.Err = fmt.Errorf("%w: %w", ErrUDPTestUnsupported, err)
+		}
 		return r
 	}
 	// Check every hop using its actual transport network before reserving
@@ -209,7 +213,9 @@ func exchangeUDP(ctx context.Context, options option.UDPTestOptions, outbound ad
 		return 0, ctx.Err()
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		if err = conn.SetDeadline(deadline); err != nil {
+		// Several stream/multiplexed UDP transports do not implement deadlines.
+		// The cancellation callback above still bounds the probe by closing it.
+		if err = conn.SetDeadline(deadline); err != nil && !errors.Is(err, os.ErrInvalid) {
 			return 0, err
 		}
 	}

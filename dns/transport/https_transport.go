@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -34,6 +36,8 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 	}
 	wrapper.http2Transport = &http2.Transport{
 		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.STDConfig) (net.Conn, error) {
+			trace := adapter.NewOutboundTrace(nil)
+			ctx = adapter.WithContext(ctx, &adapter.InboundContext{OutboundTrace: trace})
 			resultConn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 			if err != nil {
 				return nil, err
@@ -46,29 +50,47 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 					return nil, errFallback
 				}
 			}
-			return wrapper.trackConn(resultConn)
+			tracked, err := wrapper.trackConn(resultConn)
+			if err != nil {
+				return nil, err
+			}
+			return adapter.WithTransportTrace(tracked, trace), nil
 		},
 	}
 	wrapper.httpTransport = &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			trace := adapter.NewOutboundTrace(nil)
+			ctx = adapter.WithContext(ctx, &adapter.InboundContext{OutboundTrace: trace})
 			resultConn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 			if err != nil {
 				return nil, err
 			}
-			return wrapper.trackConn(resultConn)
+			tracked, err := wrapper.trackConn(resultConn)
+			if err != nil {
+				return nil, err
+			}
+			return adapter.WithTransportTrace(tracked, trace), nil
 		},
 		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			trace := adapter.NewOutboundTrace(nil)
+			ctx = adapter.WithContext(ctx, &adapter.InboundContext{OutboundTrace: trace})
 			resultConn, err := dialer.DialContext(ctx, N.NetworkTCP, serverAddr)
 			if err != nil {
 				return nil, err
 			}
-			return wrapper.trackConn(resultConn)
+			tracked, err := wrapper.trackConn(resultConn)
+			if err != nil {
+				return nil, err
+			}
+			return adapter.WithTransportTrace(tracked, trace), nil
 		},
 	}
 	return wrapper
 }
 
 func (h *HTTPSTransportWrapper) RoundTrip(request *http.Request) (*http.Response, error) {
+	ctx := request.Context()
+	request = request.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { adapter.TraceTransportConn(ctx, info.Conn, h) }}))
 	if h.fallback.Load() {
 		return h.httpTransport.RoundTrip(request)
 	}

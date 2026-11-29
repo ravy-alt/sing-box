@@ -118,8 +118,8 @@ func (c *smartDestinationCache) clearTarget(target string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.generation++
-	for key, element := range c.entries {
-		if key.target == target {
+	for _, network := range []string{"tcp", "udp"} {
+		if element := c.entries[smartCacheKey{target, network}]; element != nil {
 			c.remove(element)
 		}
 	}

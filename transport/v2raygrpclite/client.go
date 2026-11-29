@@ -94,6 +94,13 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	pipeInReader, pipeInWriter := io.Pipe()
+	established := make(chan error, 1)
+	completeDial := func(err error) {
+		select {
+		case established <- err:
+		default:
+		}
+	}
 	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	request := &http.Request{
 		Method: http.MethodPost,
@@ -116,6 +123,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	var handshakeTimedOut atomic.Bool
 	handshakeTimer := time.AfterFunc(handshakeTimeout, func() {
 		handshakeTimedOut.Store(true)
+		completeDial(os.ErrDeadlineExceeded)
 		cancel()
 	})
 	// gRPC servers send the response headers together with the first message, so RoundTrip
@@ -123,6 +131,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	request = request.WithContext(httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { adapter.TraceTransportConn(ctx, info.Conn, c) },
 		WroteHeaders: func() {
+			completeDial(nil)
 			handshakeTimer.Stop()
 		},
 	}))
@@ -130,6 +139,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		response, err := c.transport.RoundTrip(request)
 		handshakeTimer.Stop()
 		if err != nil {
+			completeDial(err)
 			if handshakeTimedOut.Load() {
 				err = os.ErrDeadlineExceeded
 			}
@@ -141,7 +151,21 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			conn.setup(response.Body, nil)
 		}
 	}()
-	return conn, nil
+	select {
+	case err := <-established:
+		if err == nil && ctx.Err() == nil {
+			handshakeTimer.Stop()
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		conn.Close()
+		return nil, err
+	case <-ctx.Done():
+		conn.Close()
+		return nil, ctx.Err()
+	}
 }
 
 func (c *Client) MultiplexEnabled() bool {

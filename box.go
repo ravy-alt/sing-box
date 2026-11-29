@@ -191,7 +191,8 @@ func New(options Options) (*Box, error) {
 	needAPIService := common.Any(options.Services, func(it option.Service) bool {
 		return it.Type == C.TypeAPI
 	})
-	if service.PtrFromContext[urltest.HistoryStorage](ctx) == nil {
+	ownHistory := service.PtrFromContext[urltest.HistoryStorage](ctx) == nil
+	if ownHistory {
 		ctx = service.ContextWithPtr(ctx, urltest.NewHistoryStorage())
 	}
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
@@ -500,6 +501,10 @@ func New(options Options) (*Box, error) {
 		})
 		timeService.TimeService = ntpService
 	}
+	scope := adapter.NewScope(ctx, logFactory.Logger())
+	if ownHistory {
+		scope.Add(service.PtrFromContext[urltest.HistoryStorage](ctx).Close)
+	}
 	return &Box{
 		network:             networkManager,
 		endpoint:            endpointManager,
@@ -519,7 +524,7 @@ func New(options Options) (*Box, error) {
 		logger:              logFactory.Logger(),
 		internalService:     internalServices,
 		ntpService:          ntpService,
-		scope:               adapter.NewScope(ctx, logFactory.Logger()),
+		scope:               scope,
 	}, nil
 }
 

@@ -147,7 +147,8 @@ func (u *smartUDPSession) stop() {
 	}
 	u.health.mu.Lock()
 	u.closed = true
-	delete(u.health.pending, u)
+	// Keep sent-but-unanswered observations until their response deadline.
+	// Closing a short-lived DNS socket does not prove that UDP works.
 	u.health.mu.Unlock()
 }
 
@@ -220,6 +221,8 @@ type smartConnectionHealth struct {
 }
 
 func newSmartConnectionHealth(ctx context.Context, s *SmartURLTest, r smartDialResult, udp bool) *smartConnectionHealth {
+	// Dial cancellation ends an attempt, not the returned connection lifetime.
+	ctx = context.WithoutCancel(ctx)
 	h := &smartConnectionHealth{group: s, ctx: ctx, result: r}
 	if udp && !adapter.IsURLTest(ctx) {
 		h.udp = &smartUDPSession{ctx: ctx, health: &s.health, key: r.key, tag: r.tag, serial: r.serial}
@@ -283,13 +286,18 @@ func (c *smartConn) ReadBuffer(b *buf.Buffer) error {
 func (c *smartConn) Write(p []byte) (int, error) {
 	c.health.udp.sent()
 	n, err := c.ExtendedConn.Write(p)
-	c.health.wrote(err)
+	if len(p) > 0 || err != nil {
+		c.health.wrote(err)
+	}
 	return n, err
 }
 func (c *smartConn) WriteBuffer(b *buf.Buffer) error {
 	c.health.udp.sent()
+	hasPayload := b.Len() > 0
 	err := c.ExtendedConn.WriteBuffer(b)
-	c.health.wrote(err)
+	if hasPayload || err != nil {
+		c.health.wrote(err)
+	}
 	return err
 }
 func (c *smartConn) Close() error     { return c.health.Close() }
@@ -332,7 +340,9 @@ func (c *smartPacketConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
 func (c *smartPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	c.health.udp.sent()
 	n, err := c.NetPacketConn.WriteTo(p, addr)
-	c.health.wrote(err)
+	if len(p) > 0 || err != nil {
+		c.health.wrote(err)
+	}
 	return n, err
 }
 func (c *smartPacketConn) WritePacket(b *buf.Buffer, addr M.Socksaddr) error {

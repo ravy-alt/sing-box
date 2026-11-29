@@ -2,6 +2,7 @@ package httpclient
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,10 @@ type ManagedTransport struct {
 	rebuildAccess sync.Mutex
 	factory       func() (innerTransport, error)
 	cheapRebuild  bool
+	closed        bool // rebuildAccess
+	updates       *adapter.GroupUpdates
+	revision      uint64                       // rebuildAccess
+	live          map[*transportEpoch]struct{} // rebuildAccess, includes draining epochs
 
 	dialer          N.Dialer
 	headers         http.Header
@@ -63,23 +68,61 @@ func (b *managedResponseBody) Close() error {
 }
 
 func (t *ManagedTransport) getEpoch() (*transportEpoch, error) {
-	epoch := t.epoch.Load()
-	if epoch != nil {
-		return epoch, nil
+	var revision uint64
+	if t.updates != nil {
+		revision, _ = t.updates.State()
 	}
 	t.rebuildAccess.Lock()
-	defer t.rebuildAccess.Unlock()
-	epoch = t.epoch.Load()
-	if epoch != nil {
+	var retired *transportEpoch
+	defer func() { t.rebuildAccess.Unlock(); t.retireEpoch(retired) }()
+	if t.closed {
+		return nil, net.ErrClosed
+	}
+	if revision > t.revision {
+		retired = t.epoch.Swap(nil)
+		t.revision = revision
+	}
+	if epoch := t.epoch.Load(); epoch != nil {
+		t.trackEpochLocked(epoch)
 		return epoch, nil
 	}
 	inner, err := t.factory()
 	if err != nil {
 		return nil, err
 	}
-	epoch = &transportEpoch{transport: inner}
+	epoch := &transportEpoch{transport: inner}
+	t.trackEpochLocked(epoch)
 	t.epoch.Store(epoch)
 	return epoch, nil
+}
+
+func (t *ManagedTransport) trackEpochLocked(epoch *transportEpoch) {
+	if t.live == nil {
+		t.live = make(map[*transportEpoch]struct{})
+	}
+	t.live[epoch] = struct{}{}
+}
+
+func (t *ManagedTransport) closeEpoch(epoch *transportEpoch) {
+	t.rebuildAccess.Lock()
+	delete(t.live, epoch)
+	t.rebuildAccess.Unlock()
+	epoch.tryClose()
+}
+
+func (t *ManagedTransport) retireChangedGeneration() {
+	if t.updates == nil {
+		return
+	}
+	revision, _ := t.updates.State()
+	t.rebuildAccess.Lock()
+	var retired *transportEpoch
+	if !t.closed && revision > t.revision {
+		retired = t.epoch.Swap(nil)
+		t.revision = revision
+	}
+	t.rebuildAccess.Unlock()
+	t.retireEpoch(retired)
 }
 
 func (t *ManagedTransport) acquireEpoch() (*transportEpoch, error) {
@@ -98,7 +141,7 @@ func (t *ManagedTransport) acquireEpoch() (*transportEpoch, error) {
 
 func (t *ManagedTransport) releaseEpoch(epoch *transportEpoch) {
 	if epoch.active.Add(-1) == 0 && epoch.marked.Load() {
-		epoch.tryClose()
+		t.closeEpoch(epoch)
 	}
 }
 
@@ -108,7 +151,7 @@ func (t *ManagedTransport) retireEpoch(epoch *transportEpoch) {
 	}
 	epoch.marked.Store(true)
 	if epoch.active.Load() == 0 {
-		epoch.tryClose()
+		t.closeEpoch(epoch)
 	}
 }
 
@@ -152,7 +195,7 @@ func (t *ManagedTransport) Reset() {
 	oldEpoch := t.epoch.Swap(nil)
 	if t.cheapRebuild {
 		t.rebuildAccess.Lock()
-		if t.epoch.Load() == nil {
+		if !t.closed && t.epoch.Load() == nil {
 			inner, err := t.factory()
 			if err == nil {
 				t.epoch.Store(&transportEpoch{transport: inner})
@@ -164,9 +207,17 @@ func (t *ManagedTransport) Reset() {
 }
 
 func (t *ManagedTransport) close() error {
+	t.rebuildAccess.Lock()
+	t.closed = true
 	epoch := t.epoch.Swap(nil)
 	if epoch != nil {
-		return epoch.transport.Close()
+		t.trackEpochLocked(epoch)
+	}
+	live := t.live
+	t.live = nil
+	t.rebuildAccess.Unlock()
+	for epoch := range live {
+		epoch.tryClose()
 	}
 	return nil
 }

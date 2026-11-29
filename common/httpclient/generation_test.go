@@ -1,0 +1,67 @@
+package httpclient
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/sagernet/sing-box/adapter"
+
+	"github.com/stretchr/testify/require"
+)
+
+type auditHTTPTransport struct{ closed atomic.Bool }
+
+func (t *auditHTTPTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+}
+func (t *auditHTTPTransport) CloseIdleConnections() {}
+func (t *auditHTTPTransport) Close() error          { t.closed.Store(true); return nil }
+func TestManagedTransportDrainsOldProviderGeneration(t *testing.T) {
+	updates := adapter.NewGroupUpdates()
+	old := new(auditHTTPTransport)
+	next := new(auditHTTPTransport)
+	transport := &ManagedTransport{updates: updates, factory: func() (innerTransport, error) { return next, nil }}
+	transport.epoch.Store(&transportEpoch{transport: old})
+	request, err := http.NewRequest("GET", "http://example.test", nil)
+	require.NoError(t, err)
+	response, err := transport.RoundTrip(request)
+	require.NoError(t, err)
+	updates.Notify()
+	other, err := transport.RoundTrip(request)
+	require.NoError(t, err)
+	require.False(t, old.closed.Load(), "active response owns old epoch")
+	require.NoError(t, response.Body.Close())
+	require.True(t, old.closed.Load())
+	other.Body.Close()
+	require.NoError(t, transport.close())
+	require.True(t, next.closed.Load())
+	_, err = transport.RoundTrip(request)
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func TestManagedTransportCloseIncludesDrainingEpochs(t *testing.T) {
+	updates := adapter.NewGroupUpdates()
+	var pools []*auditHTTPTransport
+	transport := &ManagedTransport{updates: updates, factory: func() (innerTransport, error) {
+		p := new(auditHTTPTransport)
+		pools = append(pools, p)
+		return p, nil
+	}}
+	request, err := http.NewRequest("GET", "http://example.test", nil)
+	require.NoError(t, err)
+	for range 2 {
+		response, err := transport.RoundTrip(request)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		updates.Notify()
+	}
+	require.False(t, pools[0].closed.Load())
+	require.NoError(t, transport.close())
+	for _, pool := range pools {
+		require.True(t, pool.closed.Load())
+	}
+}

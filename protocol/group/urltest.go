@@ -201,6 +201,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	if outbound == nil {
 		return nil, E.New("missing supported outbound")
 	}
+	leaf, _ := urltest.ResolveNetwork(outbound, networkName)
 	adapter.TraceOutbound(ctx, outbound)
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err == nil {
@@ -208,7 +209,9 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	}
 	s.logger.ErrorContext(ctx, err)
 	if !adapter.IsURLTest(ctx) && ctx.Err() == nil {
-		s.group.history.DeleteURLTestHistory(outbound.Tag())
+		if leaf != nil && networkName == N.NetworkTCP {
+			s.group.history.DeleteURLTestHistory(leaf.Tag(), s.group.link)
+		}
 	}
 	return nil, err
 }
@@ -225,9 +228,6 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	if !adapter.IsURLTest(ctx) && ctx.Err() == nil {
-		s.group.history.DeleteURLTestHistory(outbound.Tag())
-	}
 	return nil, err
 }
 
@@ -266,6 +266,9 @@ type URLTestGroup struct {
 }
 
 func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
+	if interval < 0 || idleTimeout < 0 {
+		return nil, E.New("URL test intervals cannot be negative")
+	}
 	if interval == 0 {
 		interval = C.DefaultURLTestInterval
 	}
@@ -407,7 +410,7 @@ func (g *URLTestGroup) refreshMembers() {
 }
 
 func (g *URLTestGroup) Selected(network string) adapter.Outbound {
-	g.refreshMembers()
+	g.performUpdateCheck()
 	g.stateMu.Lock()
 	selected := g.selectedOutboundTCP
 	if network == N.NetworkUDP {
@@ -432,13 +435,17 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 	g.stateMu.Unlock()
 	var minDelay uint16
 	var best adapter.Outbound
-	if previous != nil && common.Contains(previous.Network(), network) {
+	supports := func(node adapter.Outbound) bool {
+		leaf, err := urltest.ResolveNetwork(node, network)
+		return err == nil && common.Contains(leaf.Network(), network)
+	}
+	if previous != nil && supports(previous) {
 		if history := g.history.LoadOutboundNetworkHistory(previous, g.link, network); history != nil && history.Delay > 0 {
 			best, minDelay = previous, history.Delay
 		}
 	}
 	for _, o := range outbounds {
-		if !common.Contains(o.Network(), network) {
+		if !supports(o) {
 			continue
 		}
 		history := g.history.LoadOutboundNetworkHistory(o, g.link, network)
@@ -450,7 +457,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		return best, true
 	}
 	for _, o := range outbounds {
-		if common.Contains(o.Network(), network) {
+		if supports(o) {
 			return o, false
 		}
 	}
@@ -503,7 +510,13 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	if g.checking.Swap(true) {
 		return make(map[string]uint16), nil
 	}
-	defer g.checking.Store(false)
+	retry := false
+	defer func() {
+		g.checking.Store(false)
+		if retry {
+			g.requestTest()
+		}
+	}()
 	g.refreshMembers()
 	g.stateMu.Lock()
 	outbounds, revision := slices.Clone(g.outbounds), g.revision
@@ -525,7 +538,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	if g.members != nil {
 		current, changed := g.members.Updates().State()
 		if current != revision {
-			g.requestTest()
+			retry = true
 			return map[string]uint16{}, nil
 		}
 		go func() {
@@ -539,7 +552,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	result, measured := testOutbounds(testCtx, g.outbound, history, g.logger, outbounds, g.link, g.interval, force)
 	if testCtx.Err() != nil {
 		if ctx.Err() == nil && g.ctx.Err() == nil {
-			g.requestTest()
+			retry = true
 		}
 		return result, testCtx.Err()
 	}
@@ -554,7 +567,7 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	}
 	if g.members != nil {
 		if !g.members.Updates().Commit(revision, commit) {
-			g.requestTest()
+			retry = true
 			return map[string]uint16{}, nil
 		}
 	} else {
@@ -630,18 +643,7 @@ func testOutbounds(ctx context.Context, _ adapter.OutboundManager, history *urlt
 		b.Go(key, func() (any, error) {
 			probeCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
 			defer cancel()
-			completed := make(chan urltest.Result, 1)
-			started := time.Now()
-			go func() { completed <- urltest.URLTestWithResult(probeCtx, link, work.outbound) }()
-			var observation urltest.Result
-			select {
-			case observation = <-completed:
-			case <-probeCtx.Done():
-				observation = urltest.Result{URL: link, Started: started, Via: key, Err: probeCtx.Err()}
-				if _, group := adapter.OutboundGroupFor(work.outbound); !group {
-					observation.Outbound = key
-				}
-			}
+			observation := urltest.BoundedURLTestWithResult(probeCtx, link, work.outbound)
 			if ctx.Err() != nil {
 				return nil, nil
 			}
@@ -691,6 +693,6 @@ func (g *URLTestGroup) performUpdateCheck() {
 	changed := func(a, b adapter.Outbound) bool { return a != nil && (b == nil || a.Tag() != b.Tag()) }
 	if changed(oldTCP, tcp) || changed(oldUDP, udp) {
 		g.interruptGroup.Interrupt(g.interruptExternalConnections)
+		g.history.NotifyUpdated()
 	}
-	g.history.NotifyUpdated()
 }

@@ -139,7 +139,7 @@ type DomainResolveOptions _DomainResolveOptions
 
 func (o DomainResolveOptions) MarshalJSON() ([]byte, error) {
 	if o.Server == "" {
-		return []byte("{}"), nil
+		return json.Marshal("")
 	} else if o.Strategy == DomainStrategy(C.DomainStrategyAsIS) &&
 		o.Timeout == 0 &&
 		!o.DisableCache &&

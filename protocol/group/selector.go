@@ -179,7 +179,11 @@ func (s *Selector) reconcile() {
 			selected = members.Outbounds[0]
 		}
 	}
-	if selected != nil && s.bootstrapped {
+	preferred := s.initialTag
+	if preferred == "" {
+		preferred = s.defaultTag
+	}
+	if selected != nil && s.bootstrapped && (preferred == "" || selected.Tag() == preferred) {
 		s.initialized = true
 	}
 	s.outbounds, s.selected = outbounds, selected
@@ -275,13 +279,15 @@ func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func RealTag(detour adapter.Outbound, network string) string {
-	for {
+	seen := make(map[string]bool)
+	for detour != nil && !seen[detour.Tag()] {
+		seen[detour.Tag()] = true
 		// A per-destination group can successfully use a fallback instead of
 		// Selected(). Attribute a probe of that group to the group itself.
 		if _, dynamic := detour.(adapter.DynamicOutboundGroup); dynamic {
 			return detour.Tag()
 		}
-		group, isGroup := detour.(adapter.OutboundGroup)
+		group, isGroup := adapter.OutboundGroupFor(detour)
 		if !isGroup {
 			return detour.Tag()
 		}
@@ -290,4 +296,5 @@ func RealTag(detour adapter.Outbound, network string) string {
 			return ""
 		}
 	}
+	return ""
 }
