@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"runtime"
@@ -719,6 +720,9 @@ func (s *StartedService) SetClashMode(ctx context.Context, request *ClashMode) (
 }
 
 func (s *StartedService) URLTest(ctx context.Context, request *URLTestRequest) (*emptypb.Empty, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.serviceAccess.RLock()
 	if s.serviceStatus.Status != ServiceStatus_STARTED {
 		s.serviceAccess.RUnlock()
@@ -734,7 +738,16 @@ func (s *StartedService) URLTest(ctx context.Context, request *URLTestRequest) (
 	historyStorage := boxService.urlTestHistoryStorage
 	outboundGroup, isOutboundGroup := adapter.OutboundGroupFor(outbound)
 	urlTestGroup, isURLTest := outboundGroup.(adapter.URLTestGroup)
-	if isURLTest {
+	if preparer, ok := outboundGroup.(adapter.URLTestPreparer); ok {
+		run, err := preparer.PrepareURLTest(boxService.ctx)
+		if err != nil {
+			if errors.Is(err, adapter.ErrURLTestQueueFull) {
+				return nil, status.Error(codes.ResourceExhausted, err.Error())
+			}
+			return nil, err
+		}
+		go func() { _, _ = run() }()
+	} else if isURLTest {
 		go urlTestGroup.URLTest(boxService.ctx)
 	} else if isOutboundGroup {
 		outbounds := common.FilterNotNil(common.Map(outboundGroup.All(), func(it string) adapter.Outbound {

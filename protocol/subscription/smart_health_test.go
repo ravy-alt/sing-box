@@ -53,3 +53,57 @@ func TestNestedSmartHistoryVisible(t *testing.T) {
 	s.mu.Unlock()
 	require.EqualValues(t, 123, current.history.LoadURLTestHistory(leaf.Tag(), link).Delay, "API observations must also reach the inner group")
 }
+
+func TestNestedSmartURLTestAdmissionAndLeaseRelease(t *testing.T) {
+	ctx, ob, _ := nestedSmartFixture(t)
+	control, found := adapter.OutboundGroupFor(ob)
+	require.True(t, found)
+	preparer, ok := control.(adapter.URLTestPreparer)
+	require.True(t, ok, "subscription controls must expose synchronous admission")
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var tasks []func() (map[string]uint16, error)
+	defer func() {
+		cancel()
+		for _, task := range tasks {
+			task()
+		}
+	}()
+	generation := getSubscription(t, ctx, "sub").activeSnapshot()
+	require.NotNil(t, generation)
+	defer generation.release()
+	for range 16 {
+		run, err := preparer.PrepareURLTest(requestCtx)
+		require.NoError(t, err)
+		tasks = append(tasks, run)
+	}
+	run, err := preparer.PrepareURLTest(requestCtx)
+	require.Nil(t, run)
+	require.ErrorIs(t, err, adapter.ErrURLTestQueueFull)
+	_, err = control.(adapter.URLTestGroup).URLTest(requestCtx)
+	require.ErrorIs(t, err, adapter.ErrURLTestQueueFull, "sync and async calls share the concrete group's limit")
+	generation.mu.Lock()
+	leases := generation.refs
+	generation.mu.Unlock()
+	require.GreaterOrEqual(t, leases, 17, "every accepted task leases its generation")
+	cancel()
+	for _, task := range tasks {
+		_, err = task()
+		require.ErrorIs(t, err, context.Canceled)
+	}
+	require.Eventually(t, func() bool {
+		generation.mu.Lock()
+		defer generation.mu.Unlock()
+		return generation.refs == 1
+	}, time.Second, time.Millisecond)
+	// Capacity becomes available again through the same stable control handle.
+	run, err = preparer.PrepareURLTest(requestCtx)
+	require.Nil(t, run)
+	require.ErrorIs(t, err, context.Canceled)
+	freshCtx, stop := context.WithCancel(ctx)
+	run, err = preparer.PrepareURLTest(freshCtx)
+	stop()
+	require.NoError(t, err)
+	_, err = run()
+	require.ErrorIs(t, err, context.Canceled)
+}

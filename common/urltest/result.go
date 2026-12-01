@@ -11,6 +11,9 @@ import (
 )
 
 type Result struct {
+	// Finished tracks underlying work that can outlive a caller's timeout.
+	// It is not part of the stored observation.
+	Finished <-chan struct{}
 	URL      string
 	Started  time.Time
 	Via      string

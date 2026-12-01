@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"maps"
 	"net"
 	"net/url"
 	"slices"
@@ -31,17 +30,21 @@ func RegisterSmartURLTest(registry *outbound.Registry) {
 
 var _ adapter.SmartURLTestGroup = (*SmartURLTest)(nil)
 
-var errSmartMembersChanged = errors.New("smart-urltest: membership changed during test")
+var (
+	errSmartMembersChanged   = errors.New("smart-urltest: membership changed during test")
+	errSmartSelectionChanged = errors.New("smart-urltest: selected node has no result in this test")
+	errSmartAllTCPFailed     = errors.New("smart-urltest: all TCP probes failed")
+)
 
 type smartTestRound struct {
 	finalized       bool
 	published       int
 	snapshot        *groupmembers.Snapshot
-	partial         map[string]uint16
+	partial         int // Number of successful TCP aliases collected so far.
 	measurements    map[string]urltest.Result
 	udpMeasurements map[string]urltest.UDPResult
+	ready           chan struct{} // All observations have been published or rejected.
 	done            chan struct{}
-	result          map[string]uint16
 	err             error
 }
 
@@ -61,11 +64,16 @@ type SmartURLTest struct {
 	dialSlots, probeSlots chan struct{}
 	interruptGroup        *interrupt.Group
 	wake                  chan struct{}
+	scheduleChanged       chan struct{}
 	mu                    sync.Mutex
 	snapshot              *groupmembers.Snapshot
 	best                  map[string]string
 	round                 *smartTestRound
 	lastTest              time.Time
+	lastTestCompleted     time.Time
+	completedTests        uint64
+	testStarts            []time.Time
+	pendingTests          int
 	health                smartHealth
 }
 
@@ -110,6 +118,21 @@ func NewSmartURLTest(ctx context.Context, router adapter.Router, logger log.Cont
 	if options.MinTestInterval == 0 {
 		options.MinTestInterval = badoption.Duration(30 * time.Second)
 	}
+	if options.RecoveryInterval == 0 {
+		options.RecoveryInterval = badoption.Duration(30 * time.Second)
+	}
+	if options.MaxTestsPerMinute == 0 {
+		options.MaxTestsPerMinute = 2
+	}
+	if options.MaxTestsPerMinute < 1 || options.MaxTestsPerMinute > 1000 {
+		return nil, errors.New("smart-urltest: max_tests_per_minute must be between 1 and 1000")
+	}
+	if options.MaxPendingTests == 0 {
+		options.MaxPendingTests = 16
+	}
+	if options.MaxPendingTests < 1 || options.MaxPendingTests > 1024 {
+		return nil, errors.New("smart-urltest: max_pending_tests must be between 1 and 1024")
+	}
 	if options.CacheCapacity == 0 {
 		options.CacheCapacity = 10000
 	}
@@ -128,7 +151,7 @@ func NewSmartURLTest(ctx context.Context, router adapter.Router, logger log.Cont
 	if options.MaxConcurrentDials == 0 {
 		options.MaxConcurrentDials = 64
 	}
-	for _, duration := range []time.Duration{time.Duration(options.Interval), time.Duration(options.CacheTTL), time.Duration(options.DialTimeout), time.Duration(options.FailureWindow), time.Duration(options.UDPResponseTimeout), time.Duration(options.UDPFailureWindow), time.Duration(options.MinTestInterval)} {
+	for _, duration := range []time.Duration{time.Duration(options.Interval), time.Duration(options.CacheTTL), time.Duration(options.DialTimeout), time.Duration(options.FailureWindow), time.Duration(options.UDPResponseTimeout), time.Duration(options.UDPFailureWindow), time.Duration(options.MinTestInterval), time.Duration(options.RecoveryInterval)} {
 		if duration < time.Millisecond {
 			return nil, errors.New("smart-urltest: durations must be at least 1ms")
 		}
@@ -149,6 +172,7 @@ func NewSmartURLTest(ctx context.Context, router adapter.Router, logger log.Cont
 		cache:     smartDestinationCache{capacity: options.CacheCapacity, ttl: time.Duration(options.CacheTTL)},
 		dialSlots: make(chan struct{}, options.MaxConcurrentDials), probeSlots: make(chan struct{}, options.TestConcurrency),
 		interruptGroup: interrupt.NewGroup(), wake: make(chan struct{}, 1), best: make(map[string]string),
+		scheduleChanged: make(chan struct{}, 1),
 	}
 	if options.Tolerance != nil {
 		s.tolerance = *options.Tolerance
@@ -216,6 +240,7 @@ func (s *SmartURLTest) AttachConnection(conn io.Closer) func() {
 func (s *SmartURLTest) PerformUpdateCheck() {
 	s.ranked(N.NetworkTCP)
 	s.ranked(N.NetworkUDP)
+	s.reschedule()
 }
 func (s *SmartURLTest) InterfaceUpdated(ctx context.Context) {
 	if ctx.Err() == nil {
@@ -261,7 +286,7 @@ func (s *SmartURLTest) ranked(network string) (*groupmembers.Snapshot, []adapter
 	for _, outbound := range snapshot.Outbounds {
 		if slices.Contains(outbound.Network(), network) {
 			observation := s.probeHealth(outbound, network)
-			if observation.tcpFailed {
+			if observation.unavailable() {
 				continue
 			}
 			candidates = append(candidates, outbound)
@@ -307,107 +332,149 @@ func (s *SmartURLTest) requestTest() {
 	}
 }
 
-func (s *SmartURLTest) schedule() {
-	ticker := time.NewTicker(time.Duration(s.options.Interval))
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.probeCtx.Done():
-			return
-		case <-ticker.C:
-		case <-s.wake:
-		}
-		for {
-			round, wait, err := s.startTest(true)
-			if err != nil {
-				return
-			}
-			if wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-s.probeCtx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-				continue
-			}
-			select {
-			case <-s.probeCtx.Done():
-				return
-			case <-round.done:
-			}
-			if round.err != nil && s.probeCtx.Err() == nil {
-				s.logger.DebugContext(s.probeCtx, "automatic URL test: ", round.err)
-			}
-			break
-		}
-	}
-}
-
-// Checking the automatic cooldown and creating a round share the same lock.
-// A simultaneous API request cannot slip between those operations.
-func (s *SmartURLTest) startTest(automatic bool) (*smartTestRound, time.Duration, error) {
-	snapshot := s.refresh()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.probeCtx.Err() != nil {
-		return nil, 0, net.ErrClosed
-	}
-	if s.round != nil {
-		return s.round, 0, nil
-	}
-	if automatic {
-		if wait := time.Until(s.lastTest.Add(time.Duration(s.options.MinTestInterval))); wait > 0 {
-			return nil, wait, nil
-		}
-		select {
-		case <-s.wake:
-		default:
-		}
-	}
-	round := &smartTestRound{done: make(chan struct{}), snapshot: snapshot, partial: make(map[string]uint16), measurements: make(map[string]urltest.Result), udpMeasurements: make(map[string]urltest.UDPResult)}
-	s.round = round
-	s.lastTest = time.Now()
-	go s.runTest(snapshot, round)
-	return round, 0, nil
-}
-
 func (s *SmartURLTest) URLTest(ctx context.Context) (map[string]uint16, error) {
-	// A newly published subscription may still have its pre-publication startup
-	// round running. Retry that obsolete round once against current membership.
+	run, err := s.PrepareURLTest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return run()
+}
+
+func (s *SmartURLTest) urlTest(ctx context.Context) (map[string]uint16, error) {
+	// A subscription or selection can change while an earlier round is running.
+	// Retry once if the current members have no applicable result in that round.
 	for attempt := 0; attempt < 2; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		round, _, err := s.startTest(false)
+		round, err := s.waitTest(ctx)
 		if err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				s.mu.Lock()
-				partial := maps.Clone(round.partial)
-				s.mu.Unlock()
-				if len(partial) > 0 && s.publishTest(round, partial, false) {
+				if partial := s.partialTestResult(round); len(partial) > 0 {
 					return partial, nil
 				}
 			}
 			return nil, ctx.Err()
 		case <-s.probeCtx.Done():
 			return nil, net.ErrClosed
-		case <-round.done:
-			if s.probeCtx.Err() != nil {
-				return nil, net.ErrClosed
+		case <-round.ready:
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return nil, ctx.Err()
 			}
-			if errors.Is(round.err, errSmartMembersChanged) && attempt == 0 {
+			result, err := s.testResult(round)
+			if (errors.Is(err, errSmartMembersChanged) || errors.Is(err, errSmartSelectionChanged)) && attempt == 0 {
+				// The old result can be ready while its underlying work still
+				// owns the round. Wait before retrying against the current nodes.
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-s.probeCtx.Done():
+					return nil, net.ErrClosed
+				case <-round.done:
+				}
 				continue
 			}
-			return maps.Clone(round.result), round.err
+			return result, err
 		}
 	}
 	return nil, errSmartMembersChanged
+}
+
+// Resolve outside mu and the membership publication barrier: a nested group's
+// selection may need either lock. Selector changes do not advance membership.
+func (s *SmartURLTest) testSelections(round *smartTestRound) map[string]string {
+	selections := make(map[string]string)
+	for _, outbound := range round.snapshot.Outbounds {
+		if leaf, err := urltest.Resolve(outbound); err == nil {
+			selections[outbound.Tag()] = leaf.Tag()
+		}
+	}
+	return selections
+}
+
+// Call under mu. Only measurements of the currently selected leaves can be
+// returned under group names, including leaves measured while unselected.
+func (s *SmartURLTest) testResultsLocked(round *smartTestRound, selections map[string]string) (map[string]uint16, bool) {
+	results := make(map[string]uint16)
+	missing := false
+	for tag, leaf := range selections {
+		observation, found := round.measurements[leaf]
+		if !found {
+			missing = true
+		} else if observation.Outbound == leaf && observation.Err == nil {
+			results[tag] = observation.Delay
+		}
+	}
+	return results, missing
+}
+
+// A finished observation can outlive its membership or selected chain while
+// cleanup is pending. Revalidate both without republishing a final result.
+func (s *SmartURLTest) testResult(round *smartTestRound) (result map[string]uint16, err error) {
+	selections := s.testSelections(round)
+	err = errSmartMembersChanged
+	s.members.Updates().Commit(round.snapshot.Revision, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.probeCtx.Err() != nil {
+			err = net.ErrClosed
+			return
+		}
+		if round.err != nil && !errors.Is(round.err, errSmartAllTCPFailed) {
+			err = round.err
+			return
+		}
+		var missing bool
+		result, missing = s.testResultsLocked(round, selections)
+		err = nil
+		if len(result) == 0 {
+			result = nil
+			if missing {
+				err = errSmartSelectionChanged
+			} else {
+				err = errSmartAllTCPFailed
+			}
+		}
+	})
+	return
+}
+
+func (s *SmartURLTest) partialTestResult(round *smartTestRound) (result map[string]uint16) {
+	selections := s.testSelections(round)
+	s.members.Updates().Commit(round.snapshot.Revision, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.probeCtx.Err() != nil {
+			return
+		}
+		current, _ := s.testResultsLocked(round, selections)
+		if len(current) == 0 {
+			return
+		}
+		if !round.finalized {
+			if s.round != round {
+				return
+			}
+			round.published = round.partial
+			s.storeTestLocked(round)
+		}
+		result = current
+	})
+	return
+}
+
+// Call under mu and the membership publication barrier.
+func (s *SmartURLTest) storeTestLocked(round *smartTestRound) {
+	for _, observation := range round.measurements {
+		observation.Store(s.history)
+	}
+	for _, observation := range round.udpMeasurements {
+		observation.Store(s.history)
+	}
 }
 
 // Publish only measured leaves. Ranking is derived from current selections and
@@ -423,12 +490,7 @@ func (s *SmartURLTest) publishTest(round *smartTestRound, results map[string]uin
 		}
 		round.finalized = final
 		round.published = len(results)
-		for _, observation := range round.measurements {
-			observation.Store(s.history)
-		}
-		for _, observation := range round.udpMeasurements {
-			observation.Store(s.history)
-		}
+		s.storeTestLocked(round)
 		committed = true
 	})
 	return committed
@@ -537,20 +599,27 @@ func (s *SmartURLTest) runTest(snapshot *groupmembers.Snapshot, round *smartTest
 	}
 	go func() { workers.Wait(); close(completed) }()
 	results := make(map[string]uint16)
+	var pending []<-chan struct{}
 	for item := range completed {
 		s.mu.Lock()
 		leafTag := jobs[item.index].outbound.Tag()
 		if item.udp != nil {
 			round.udpMeasurements[leafTag] = *item.udp
+			if item.udp.Finished != nil {
+				pending = append(pending, item.udp.Finished)
+			}
 		} else {
 			tcpPending--
 			round.measurements[leafTag] = item.result
+			if item.result.Finished != nil {
+				pending = append(pending, item.result.Finished)
+			}
 			for _, tag := range jobs[item.index].aliases {
 				if item.result.Outbound != "" && item.result.Err == nil {
 					results[tag] = item.result.Delay
-					round.partial[tag] = item.result.Delay
 				}
 			}
+			round.partial = len(results)
 		}
 		s.mu.Unlock()
 		if item.udp == nil && tcpPending == 0 {
@@ -558,20 +627,35 @@ func (s *SmartURLTest) runTest(snapshot *groupmembers.Snapshot, round *smartTest
 		}
 	}
 	committed := s.publishTest(round, results, true)
+	s.mu.Lock()
 	if s.probeCtx.Err() != nil {
 		round.err = net.ErrClosed
 	} else if !committed {
 		round.err = errSmartMembersChanged
 		s.requestTest()
 	} else if len(results) == 0 {
-		round.err = errors.New("smart-urltest: all TCP probes failed")
-	} else {
-		round.result = results
+		round.err = errSmartAllTCPFailed
+	}
+	close(round.ready)
+	s.mu.Unlock()
+	// Publish deadlines as failures promptly, but retain ownership of the round
+	// until its actual work exits. A stalled dialer must not accumulate another
+	// batch on each recovery tick. Shutdown still releases the scheduler.
+waitPending:
+	for _, finished := range pending {
+		select {
+		case <-s.probeCtx.Done():
+			break waitPending
+		case <-finished:
+		}
 	}
 	s.mu.Lock()
+	s.lastTestCompleted = time.Now()
+	s.completedTests++
 	s.round = nil
 	close(round.done)
 	s.mu.Unlock()
+	s.reschedule()
 }
 
 func (s *SmartURLTest) probe(outbound adapter.Outbound) urltest.Result {
@@ -591,9 +675,13 @@ func (s *SmartURLTest) probe(outbound adapter.Outbound) urltest.Result {
 		return failure
 	}
 	done := make(chan urltest.Result, 1)
+	finished := make(chan struct{})
+	failure.Finished = finished
 	go func() {
+		defer close(finished)
 		result := urltest.URLTestWithResult(ctx, s.options.URL, outbound)
 		<-s.probeSlots
+		result.Finished = finished
 		done <- result
 	}()
 	select {
