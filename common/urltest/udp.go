@@ -69,6 +69,9 @@ func OutboundUDPTestOptions(outbound adapter.Outbound) option.UDPTestOptions {
 }
 
 type UDPResult struct {
+	// Finished closes only after the underlying exchange releases its slot.
+	// Schedulers can prevent a new round from overlapping timed-out work.
+	Finished <-chan struct{}
 	Options  option.UDPTestOptions
 	Started  time.Time
 	Outbound string
@@ -128,9 +131,12 @@ func UDPTestWithResult(parent context.Context, options option.UDPTestOptions, ou
 	}
 	r.Started = time.Now()
 	r.Outbound = leaf.Tag()
+	finished := make(chan struct{})
+	r.Finished = finished
 	done := make(chan UDPResult, 1)
 	var dialStarted atomic.Bool
 	go func(result UDPResult) {
+		defer close(finished)
 		defer func() { <-udpProbeSlots }()
 		// Selection or subscription capability may have changed while queued.
 		if result.checkNetwork(ctx, leaf) {

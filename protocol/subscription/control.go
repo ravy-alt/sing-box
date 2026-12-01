@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
@@ -121,6 +122,39 @@ func (g *managedGroup) TestURL() (link string) {
 }
 
 type managedSmartURLTest struct{ *managedURLTest }
+
+func (g *managedSmartURLTest) PrepareURLTest(ctx context.Context) (func() (map[string]uint16, error), error) {
+	return g.member.prepareURLTest(ctx)
+}
+
+// Reserve against the current concrete group before spawning a worker, keeping
+// each enclosing generation leased until the accepted task actually returns.
+func (m *member) prepareURLTest(ctx context.Context) (func() (map[string]uint16, error), error) {
+	generation := m.owner.activeSnapshot()
+	if generation == nil {
+		return nil, net.ErrClosed
+	}
+	var run func() (map[string]uint16, error)
+	var err error
+	outbound, found := generation.outbounds.Outbound(m.tag)
+	if !found {
+		err = E.New("subscription member not found: ", m.tag)
+	} else if nested, ok := outbound.(*member); ok {
+		run, err = nested.prepareURLTest(ctx)
+	} else if preparer, ok := outbound.(adapter.URLTestPreparer); ok {
+		run, err = preparer.PrepareURLTest(ctx)
+	} else {
+		err = E.New("subscription member no longer supports URL test admission")
+	}
+	if err != nil {
+		generation.release()
+		return nil, err
+	}
+	return sync.OnceValues(func() (map[string]uint16, error) {
+		defer generation.release()
+		return run()
+	}), nil
+}
 
 func (g *managedSmartURLTest) DynamicSelection() {}
 func (g *managedSmartURLTest) UDPTestOptions() option.UDPTestOptions {

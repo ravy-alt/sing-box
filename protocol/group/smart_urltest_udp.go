@@ -12,7 +12,12 @@ import (
 type smartProbeHealth struct {
 	tcp, udp           uint16
 	tcpFailed          bool
+	tcpKnown           bool
 	udpRoute, udpKnown bool
+}
+
+func (h smartProbeHealth) unavailable() bool {
+	return h.tcpFailed || (h.udpRoute && h.udpKnown && h.udp == 0)
 }
 
 func (h smartProbeHealth) tier() int {
@@ -42,6 +47,7 @@ func (s *SmartURLTest) probeHealth(outbound adapter.Outbound, network string) sm
 		return health
 	}
 	if h := s.history.LoadURLTestObservation(leaf.Tag(), s.options.URL); h != nil {
+		health.tcpKnown = true
 		health.tcp = h.Delay
 		health.tcpFailed = h.Delay == 0 && !health.udpRoute
 	}
@@ -87,7 +93,7 @@ func compareSmartHealth(a, b smartProbeHealth) int {
 func smartChooseHealthy(tags []string, health map[string]smartProbeHealth, current string, tolerance uint16) string {
 	best := ""
 	for _, tag := range tags {
-		if health[tag].tcpFailed {
+		if health[tag].unavailable() {
 			continue
 		}
 		if best == "" || compareSmartHealth(health[tag], health[best]) < 0 {
@@ -98,7 +104,7 @@ func smartChooseHealthy(tags []string, health map[string]smartProbeHealth, curre
 		return ""
 	}
 	old, candidate := health[current], health[best]
-	if slices.Contains(tags, current) && !old.tcpFailed && old.tier() == candidate.tier() {
+	if slices.Contains(tags, current) && !old.unavailable() && old.tier() == candidate.tier() {
 		if old.tcp == 0 && candidate.tcp == 0 && old.udp == candidate.udp {
 			return current
 		} // No measurement yet: preserve startup affinity.
@@ -129,7 +135,7 @@ func (s *SmartURLTest) usableAffinity(network string, cached string, candidates 
 		return false
 	}
 	a, b := s.probeHealth(previous, network), s.probeHealth(preferred, network)
-	if a.tcpFailed || a.tier() > b.tier() {
+	if a.unavailable() || a.tier() > b.tier() {
 		return false
 	}
 	if network == N.NetworkTCP {

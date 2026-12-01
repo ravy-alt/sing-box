@@ -47,7 +47,6 @@ func (s *SmartURLTest) connect(ctx context.Context, network string, destination 
 	}
 	snapshot, candidates, best := s.ranked(network)
 	if len(candidates) == 0 {
-		s.requestTest()
 		return smartDialResult{smartAttemptResult: smartAttemptResult{err: fmt.Errorf("smart-urltest: no %s candidates", network)}}
 	}
 	metadata := adapter.InboundContext{Destination: destination}

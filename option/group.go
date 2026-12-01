@@ -41,6 +41,9 @@ type SmartURLTestOutboundOptions struct {
 	UDPMinSessions     int                `json:"udp_min_sessions,omitempty"`
 	UDPFailureRatio    float64            `json:"udp_failure_ratio,omitempty"`
 	MinTestInterval    badoption.Duration `json:"min_test_interval,omitempty"`
+	RecoveryInterval   badoption.Duration `json:"recovery_interval,omitempty"`
+	MaxTestsPerMinute  int                `json:"max_tests_per_minute,omitempty"`
+	MaxPendingTests    int                `json:"max_pending_tests,omitempty"`
 	TestConcurrency    int                `json:"test_concurrency,omitempty"`
 	MaxConcurrentDials int                `json:"max_concurrent_dials,omitempty"`
 }

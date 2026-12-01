@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"time"
 
@@ -189,4 +190,13 @@ type URLTestGroup interface {
 	OutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)
 	PerformUpdateCheck()
+}
+
+var ErrURLTestQueueFull = errors.New("too many pending URL tests")
+
+// URLTestPreparer reserves capacity before an asynchronous caller starts a
+// worker. On success the caller must execute the returned task, even if its
+// context has since been cancelled, to release capacity and generation leases.
+type URLTestPreparer interface {
+	PrepareURLTest(ctx context.Context) (func() (map[string]uint16, error), error)
 }
